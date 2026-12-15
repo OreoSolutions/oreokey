@@ -5,9 +5,8 @@
 /// có nghĩa vô hại trong ngữ cảnh thường — để tránh che nhầm.
 const PROFANITY: &[&str] = &[
     // Tiếng Việt
-    "đụ", "địt", "đéo", "lồn", "cặc", "buồi", "đĩ", "cứt",
-    "đm", "đcm", "đmm", "đjt", "vcl", "vkl", "cmm", "clm", "cặk", "cak",
-    // Tiếng Anh
+    "đụ", "địt", "đéo", "lồn", "cặc", "buồi", "đĩ", "cứt", "đm", "đcm", "đmm", "đjt", "vcl", "vkl",
+    "cmm", "clm", "cặk", "cak", // Tiếng Anh
     "fuck", "fucking", "fucker", "shit", "bitch", "cunt", "asshole", "dick",
 ];
 
@@ -69,16 +68,25 @@ mod tests {
     fn normal_words_untouched() {
         let mut e = engine();
         type_str(&mut e, "vieetj");
-        assert_eq!(e.on_key(KeyInput::WordBreak(Some(' '))), Action::PassThrough);
+        assert_eq!(
+            e.on_key(KeyInput::WordBreak(Some(' '))),
+            Action::PassThrough
+        );
         // "đó" chứa "đ" nhưng không nằm trong danh sách.
         type_str(&mut e, "ddos");
-        assert_eq!(e.on_key(KeyInput::WordBreak(Some(' '))), Action::PassThrough);
+        assert_eq!(
+            e.on_key(KeyInput::WordBreak(Some(' '))),
+            Action::PassThrough
+        );
     }
 
     #[test]
     fn disabled_by_default_config() {
         let mut e = Engine::new(EngineConfig::default());
         type_str(&mut e, "ddeos");
-        assert_eq!(e.on_key(KeyInput::WordBreak(Some(' '))), Action::PassThrough);
+        assert_eq!(
+            e.on_key(KeyInput::WordBreak(Some(' '))),
+            Action::PassThrough
+        );
     }
 }

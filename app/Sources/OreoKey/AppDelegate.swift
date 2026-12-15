@@ -1,14 +1,28 @@
 import AppKit
 
 // Callback C không capture được context — trỏ về singleton.
-private func statusChanged(_ vnOn: Bool) {
+private func statusChanged(_: Bool) {
     DispatchQueue.main.async {
-        AppDelegate.instance?.syncUI(vnOn: vnOn)
-        // Bật tiếng Việt → input source hệ thống phải là bàn phím Latin,
-        // tránh hai bộ gõ xử lý chồng nhau.
-        if vnOn {
-            InputSource.ensureLatin()
+        // Queued notifications can be stale by the time the main queue runs.
+        if Core.takeLatinRequest() {
+            let selected = InputSource.ensureLatin()
+            Core.setSuspended(!selected || InputSource.currentIsInputMethod)
         }
+        AppDelegate.instance?.syncUI(vnOn: Core.vnEnabled())
+    }
+}
+
+private func saveFailed() {
+    DispatchQueue.main.async {
+        struct Warning { static var visible = false }
+        guard !Warning.visible else { return }
+        Warning.visible = true
+        defer { Warning.visible = false }
+        let alert = NSAlert()
+        alert.messageText = "Không lưu được trạng thái bộ gõ"
+        alert.informativeText = "Hãy kiểm tra quyền ghi, dung lượng và bản sao settings.json trong Application Support/OreoKey rồi khởi động lại. Thay đổi có thể mất khi thoát."
+        alert.alertStyle = .warning
+        alert.runModal()
     }
 }
 
@@ -34,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         setupStatusItem()
         _ = Updater.shared  // bắt đầu kiểm tra cập nhật nền
-        Core.setStatusCallback(statusChanged)
+        Core.setSaveErrorCallback(saveFailed)
 
         // Báo app frontmost cho core (smart switch / loại trừ app).
         let center = NSWorkspace.shared.notificationCenter
@@ -50,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Sang bàn phím Nhật/Hàn/Trung → tự treo tiếng Việt; về ABC → gỡ.
         InputSource.watchForOtherInputMethods()
+        Core.setStatusCallback(statusChanged)
 
         startOrOnboard()
     }
@@ -71,9 +86,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             startFailures = 0
             let vnOn = Core.vnEnabled()
             updateIcon(vnOn: vnOn)
-            if vnOn {
-                InputSource.ensureLatin()
-            }
             return
         }
         // Quyền đã cấp nhưng tạo event tap thất bại: onboarding không giúp
@@ -226,7 +238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setMethod(_ method: String) {
         guard var s = Core.loadSettings() else { return }
         s.method = method
-        guard !Core.save(s) else { return }
+        guard !Core.save(s, keepMacros: true) else { return }
         let alert = NSAlert()
         alert.messageText = "Không thể lưu cài đặt"
         alert.informativeText = "Hãy kiểm tra quyền ghi và thử lại."
@@ -248,7 +260,7 @@ extension AppDelegate: NSMenuDelegate {
     // bao giờ nói hai điều khác nhau.
     func menuNeedsUpdate(_ menu: NSMenu) {
         syncUI(vnOn: Core.vnEnabled())
-        let settings = Core.loadSettings()
+        let settings = Core.menuSettings()
         let method = settings?.method ?? "telex"
         telexItem.state = method == "telex" ? .on : .off
         vniItem.state = method == "vni" ? .on : .off

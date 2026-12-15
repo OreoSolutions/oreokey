@@ -27,25 +27,25 @@ enum InputSource {
         sync()
     }
 
-    static func ensureLatin() {
+    static func ensureLatin() -> Bool {
         guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
-        else { return }
+        else { return false }
         if let ptr = TISGetInputSourceProperty(current, kTISPropertyInputSourceID) {
             let id = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
             // Keylayout = bàn phím tĩnh, không phải IME → không đụng vào.
-            if id.hasPrefix("com.apple.keylayout.") { return }
+            if id.hasPrefix("com.apple.keylayout.") { return true }
         }
         let filter =
             [kTISPropertyInputSourceID as String: "com.apple.keylayout.ABC"] as CFDictionary
         guard
             let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue()
                 as? [TISInputSource]
-        else { return }
+        else { return false }
         // ABC có thể chưa bật (người dùng chỉ có U.S., Colemak…): dùng bàn
         // phím ASCII-capable hiện có thay vì để IME chạy chồng.
         guard let target = list.first
             ?? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()
-        else { return }
-        TISSelectInputSource(target)
+        else { return false }
+        return TISSelectInputSource(target) == noErr
     }
 }

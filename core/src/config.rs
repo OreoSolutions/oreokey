@@ -5,8 +5,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+
+static SAVE_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+pub fn save_blocked() -> bool {
+    SAVE_BLOCKED.load(Ordering::Acquire)
+}
 
 /// All writes originate in this process (the event tap and the Swift FFI).
 /// Serializing them keeps the atomic rename protocol atomic for callers too.
@@ -148,17 +159,25 @@ fn settings_path() -> PathBuf {
 /// hợp lệ, sao lưu bản gốc sang `settings.json.bad` (để lần save kế tiếp
 /// không xóa mất macro của người dùng) rồi dùng phần đọc được.
 pub fn load() -> Settings {
-    load_from(&settings_path())
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_settings(&settings_path(), &SAVE_BLOCKED)
 }
 
+#[cfg(test)]
 fn load_from(path: &Path) -> Settings {
+    read_settings(path, &AtomicBool::new(false))
+}
+
+fn read_settings(path: &Path, blocked: &AtomicBool) -> Settings {
     // Only a missing file means "first run". Anything else unreadable must
     // be backed up first: the next save would replace it with defaults.
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Settings::default(),
         Err(_) => {
-            back_up(path);
+            if back_up(path, None).is_err() {
+                blocked.store(true, Ordering::Release);
+            }
             return Settings::default();
         }
     };
@@ -167,18 +186,47 @@ fn load_from(path: &Path) -> Settings {
     let utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
     // Editors may prepend a BOM, which serde_json rejects.
     let (settings, clean) = parse_lenient(text.strip_prefix('\u{FEFF}').unwrap_or(&text));
-    if !clean || !utf8 {
-        back_up(path);
+    if (!clean || !utf8) && back_up(path, Some(&bytes)).is_err() {
+        blocked.store(true, Ordering::Release);
     }
     settings
 }
 
-/// Keep the original as `settings.json.bad`; move it if it cannot be read.
-fn back_up(path: &Path) {
-    let bad = path.with_extension("json.bad");
-    if fs::copy(path, &bad).is_err() {
-        let _ = fs::rename(path, &bad);
+fn private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.write(true).create_new(true).open(path)
+}
+
+// Reserve a new name even when a previous recovery already exists.
+fn back_up(path: &Path, bytes: Option<&[u8]>) -> io::Result<()> {
+    for n in 0..1000 {
+        let bad = path.with_extension(if n == 0 {
+            "json.bad".to_owned()
+        } else {
+            format!("json.bad-{n}")
+        });
+        if let Some(data) = bytes {
+            let mut file = match private_file(&bad) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            io::Write::write_all(&mut file, data)?;
+            return file.sync_all();
+        }
+        // Never move an unreadable regular file. Block writes until recovery.
+        if !path.is_dir() {
+            return Err(io::Error::other("Unreadable settings"));
+        }
+        match fs::create_dir(&bad) {
+            Ok(()) => return fs::rename(path, bad),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
+    Err(io::Error::other("No available backup name"))
 }
 
 /// Trả về (settings, nguyên vẹn?). Parse chặt trước; nếu hỏng thì thử từng
@@ -188,9 +236,19 @@ fn parse_lenient(text: &str) -> (Settings, bool) {
     if let Ok(s) = serde_json::from_str(&migrated) {
         return (s, true);
     }
-    let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(&migrated) else {
+    let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str(&migrated) else {
         return (Settings::default(), false);
     };
+    use serde_json::Value;
+    if let Some(Value::Array(entries)) = obj.get_mut("macros") {
+        entries.retain(|v| MacroEntry::deserialize(v).is_ok());
+    }
+    if let Some(Value::Array(entries)) = obj.get_mut("excluded_apps") {
+        entries.retain(Value::is_string);
+    }
+    if let Some(Value::Object(entries)) = obj.get_mut("per_app_mode") {
+        entries.retain(|_, v| FixMode::deserialize(&*v).is_ok());
+    }
     let good: serde_json::Map<_, _> = obj
         .into_iter()
         .filter(|(k, v)| {
@@ -224,25 +282,43 @@ fn migrate_json(text: &str) -> String {
 /// Ghi atomic: ghi file tạm rồi rename để không bao giờ để lại file dở.
 pub fn save(settings: &Settings) -> io::Result<()> {
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if save_blocked() {
+        return Err(io::Error::other("Cannot preserve damaged settings"));
+    }
     let dir = config_dir();
-    fs::create_dir_all(&dir)?;
-    let tmp = dir.join("settings.json.tmp");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.recursive(true).create(&dir)?;
+    let tmp = dir.join(format!(
+        "settings.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
     let json = serde_json::to_string_pretty(settings).map_err(io::Error::other)?;
     // fsync before rename so a crash cannot leave an empty settings.json.
-    let mut f = fs::File::create(&tmp)?;
-    io::Write::write_all(&mut f, json.as_bytes())?;
-    // sync_all() is F_FULLFSYNC on macOS (milliseconds to tens of ms), and
-    // hotkey toggles save from the event-tap callback. Plain fsync orders
-    // the data before the rename, which is what this needs.
-    #[cfg(target_os = "macos")]
-    if unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&f)) } != 0 {
-        return Err(io::Error::last_os_error());
+    let mut f = private_file(&tmp)?;
+    let result = (|| {
+        io::Write::write_all(&mut f, json.as_bytes())?;
+        // sync_all() is F_FULLFSYNC on macOS (milliseconds to tens of ms), and
+        // plain fsync orders
+        // the data before the rename, which is what this needs.
+        #[cfg(target_os = "macos")]
+        if unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&f)) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(not(target_os = "macos"))]
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, settings_path())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
-    #[cfg(not(target_os = "macos"))]
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, settings_path())?;
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -251,8 +327,10 @@ mod tests {
 
     #[test]
     fn json_round_trip() {
-        let mut s = Settings::default();
-        s.method = "vni".into();
+        let mut s = Settings {
+            method: "vni".into(),
+            ..Default::default()
+        };
         s.macros.push(MacroEntry {
             from: "vn".into(),
             to: "Việt Nam".into(),
@@ -288,6 +366,32 @@ mod tests {
         assert!(s.per_app_mode.is_empty());
         assert!(parse_lenient(r#"{"method":"vni"}"#).1);
         assert!(!parse_lenient("not json").1);
+    }
+
+    #[test]
+    fn recover_individual_entries_and_preserve_previous_backups() {
+        let dir = std::env::temp_dir().join(format!("oreokey-recovery-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let data = r#"{"macros":[{"from":"a","to":"A"},{"from":"b"},{"from":"c","to":"C"}],
+            "per_app_mode":{"one":"auto","two":"broken"},"excluded_apps":["A",1]}"#;
+        fs::write(&path, data).unwrap();
+        let s = load_from(&path);
+        assert_eq!(s.macros.len(), 2);
+        assert_eq!(s.macros[1].from, "c");
+        assert_eq!(s.per_app_mode["one"], FixMode::Auto);
+        assert_eq!(s.excluded_apps, ["A"]);
+        fs::write(&path, "broken").unwrap();
+        load_from(&path);
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json.bad")).unwrap(),
+            data
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json.bad-1")).unwrap(),
+            "broken"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -57,12 +57,16 @@ const RING_CAP: usize = 16;
 #[derive(Debug)]
 pub struct GhostGuard {
     /// (keycode, timestamp phần cứng) của các phím vừa bị nuốt.
-    recent: VecDeque<(u16, u64)>,
+    recent: VecDeque<(u64, u64)>,
     /// Khoảng cách tối đa (cùng đơn vị với timestamp) để coi là bản sao.
     window: u64,
 }
 
 impl GhostGuard {
+    pub fn clear(&mut self) {
+        self.recent.clear();
+    }
+
     pub fn new(window: u64) -> GhostGuard {
         GhostGuard {
             recent: VecDeque::with_capacity(RING_CAP),
@@ -71,19 +75,23 @@ impl GhostGuard {
     }
 
     /// Ghi nhận một phím vừa bị nuốt (đã trả `Drop` vì Replace).
-    pub fn record_drop(&mut self, keycode: u16, ts: u64) {
-        self.recent.push_back((keycode, ts));
-        if self.recent.len() > RING_CAP {
+    pub fn record_drop(&mut self, keycode: u64, ts: u64) {
+        if self.recent.len() == RING_CAP {
             self.recent.pop_front();
         }
+        self.recent.push_back((keycode, ts));
     }
 
     /// `ts` có phải bản sao của một phím vừa bị nuốt không? Bản sao luôn
     /// đến SAU bản gốc (`ts >= dropped_ts`) và trong cửa sổ hẹp. Chỉ so
     /// một chiều để không bao giờ nuốt nhầm một phím đến TRƯỚC.
-    pub fn is_ghost(&self, keycode: u16, ts: u64) -> bool {
+    pub fn is_ghost(&self, keycode: u64, ts: u64) -> bool {
         self.recent.iter().any(|&(code, dropped_ts)| {
-            code == keycode && ts >= dropped_ts && ts - dropped_ts <= self.window
+            ts != 0
+                && dropped_ts != 0
+                && code == keycode
+                && ts >= dropped_ts
+                && ts - dropped_ts <= self.window
         })
     }
 }
@@ -111,14 +119,20 @@ mod tests {
         // Dữ liệu thực địa: phím hủy dấu thật đến +222ms — KHÔNG phải bóng ma.
         let mut g = guard();
         g.record_drop(1, 1000);
-        assert!(!g.is_ghost(1, 1222), "gõ lặp 222ms là chủ đích, phải cho qua");
+        assert!(
+            !g.is_ghost(1, 1222),
+            "gõ lặp 222ms là chủ đích, phải cho qua"
+        );
     }
 
     #[test]
     fn ranh_gioi_cua_so() {
         let mut g = guard();
         g.record_drop(1, 1000);
-        assert!(g.is_ghost(1, 1000 + WINDOW_MS), "đúng mép cửa sổ vẫn là bóng ma");
+        assert!(
+            g.is_ghost(1, 1000 + WINDOW_MS),
+            "đúng mép cửa sổ vẫn là bóng ma"
+        );
         assert!(!g.is_ghost(1, 1000 + WINDOW_MS + 1), "quá mép thì cho qua");
     }
 
@@ -144,8 +158,11 @@ mod tests {
         let mut g = guard();
         g.record_drop(1, 1000); // s#1
         g.record_drop(1, 1222); // s#2 thật (đã cho qua ở tầng trên, cũng bị nuốt vì Replace)
-        // bóng ma của s#1, timestamp ~ +12ms so với s#1:
-        assert!(g.is_ghost(1, 1012), "bóng ma của s#1 vẫn phải bị bắt sau khi s#2 vào ring");
+                                // bóng ma của s#1, timestamp ~ +12ms so với s#1:
+        assert!(
+            g.is_ghost(1, 1012),
+            "bóng ma của s#1 vẫn phải bị bắt sau khi s#2 vào ring"
+        );
     }
 
     #[test]

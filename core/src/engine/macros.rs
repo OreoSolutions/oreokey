@@ -82,7 +82,10 @@ mod tests {
     fn no_match_passes_through() {
         let mut e = engine_with_macros();
         type_str(&mut e, "vietj");
-        assert_eq!(e.on_key(KeyInput::WordBreak(Some(' '))), Action::PassThrough);
+        assert_eq!(
+            e.on_key(KeyInput::WordBreak(Some(' '))),
+            Action::PassThrough
+        );
     }
 
     #[test]
@@ -124,6 +127,9 @@ mod tests {
         cfg.macros_enabled = false;
         e.set_config(cfg);
         type_str(&mut e, "vn");
-        assert_eq!(e.on_key(KeyInput::WordBreak(Some(' '))), Action::PassThrough);
+        assert_eq!(
+            e.on_key(KeyInput::WordBreak(Some(' '))),
+            Action::PassThrough
+        );
     }
 }

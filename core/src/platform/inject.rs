@@ -1,326 +1,391 @@
-//! Thực hiện `Action::Replace` vào app đích — trái tim của việc chống
-//! dính/nháy chữ. Thứ tự ưu tiên: AX API (nguyên tử, không nháy) →
-//! key injection với diff tối thiểu, gộp chuỗi vào ít event nhất.
-
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
-
+//! Replacement stays on the tap thread. No runtime lock crosses AX,
+//! CGEvent construction, event delivery, or a compatibility delay.
+use super::{
+    ax::{self, AxFail},
+    profiles::ResolvedProfile,
+};
+use crate::config::FixMode;
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapProxy, EventField};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use std::time::{Duration, Instant};
 
-use super::ax;
-use super::profiles::ResolvedProfile;
-use crate::config::FixMode;
-
-/// Đánh dấu event do OreoKey bơm ra để tap bỏ qua ("OREO").
 pub const MAGIC: i64 = 0x4F52_454F;
-
-/// How long an app stays marked "AX unsupported" before AX is tried again.
 pub const AX_RETRY: Duration = Duration::from_secs(60);
-
 const KEY_BACKSPACE: u16 = 51;
 const KEY_SPACE: u16 = 49;
 const KEY_LEFT_ARROW: u16 = 123;
-/// Số đơn vị UTF-16 tối đa mỗi event chữ — một số app bỏ ký tự khi
-/// nhận chuỗi quá dài trong một event.
 const CHUNK_UTF16: usize = 8;
+// Bound allocations before doing anything destructive. Oversized edits
+// can still use AX. Otherwise leave the original keystroke untouched.
+const MAX_PAIRS: usize = 2048;
 
-/// What became of a replacement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// Delivered (AX or injected keys).
     Done,
-    /// Nothing reached the app: let the physical key through.
-    Failed,
-    /// An AX write may still land late, so nothing else may be sent for
-    /// this edit: the caller must drop the key and resync its buffer.
-    Unknown,
+    Failed,  // Nothing sent. Keep the physical key.
+    Unknown, // Partial or late delivery. Drop the key and forget composition.
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn apply(
-    proxy: CGEventTapProxy,
-    old: &str,
-    text: &str,
-    profile: &ResolvedProfile,
-    bundle: &str,
-    ax_failed: &mut HashMap<String, Instant>,
-    selection_len: Option<isize>,
-    ax_deadline: Instant,
-) -> Outcome {
-    let backspaces = old.chars().count();
-    // Chèn thuần (không xóa gì): bơm phím không thể nháy, và AX lúc này
-    // dễ dính race với ký tự passthrough đang trên đường đến app → bơm.
-    let ax_worth_it = !old.is_empty();
+#[derive(Default)]
+pub struct Availability {
+    pub blocked: bool,
+    pub hung: bool,
+}
 
-    if super::debug_enabled() {
-        super::dlog(&format!(
-            "apply bundle={bundle} mode={:?} replace_len={} text_len={} browser_fix={}",
-            profile.mode,
-            old.chars().count(),
-            text.chars().count(),
-            profile.browser_fix
-        ));
-    }
-    match profile.mode {
-        FixMode::Auto => {
-            // AX trước nếu app này chưa từng fail hẳn.
-            let ax_blocked = ax_failed
-                .get(bundle)
-                .is_some_and(|t| t.elapsed() < AX_RETRY);
-            if ax_worth_it && !ax_blocked {
-                match ax::replace_tail(old, text, ax_deadline) {
-                    Ok(()) => {
-                        super::dlog("  -> AX ok");
-                        ax_failed.remove(bundle);
-                        return Outcome::Done;
-                    }
-                    // Mismatch = văn bản trước caret chưa ổn định (ký tự
-                    // passthrough chưa vào app) — KHÔNG phải app không hỗ
-                    // trợ AX, đừng cache là fail, chỉ fallback lần này.
-                    Err(ax::AxFail::Mismatch) => {
-                        super::dlog("  -> AX mismatch, fallback inject");
-                    }
-                    Err(ax::AxFail::Unsupported) => {
-                        super::dlog("  -> AX unsupported, cache fail + inject");
-                        ax_failed.insert(bundle.to_string(), Instant::now());
-                    }
-                    // Injecting backspaces now could race a late AX write
-                    // and delete real text.
-                    Err(ax::AxFail::Unknown) => {
-                        super::dlog("  -> AX outcome unknown, cache fail + drop");
-                        ax_failed.insert(bundle.to_string(), Instant::now());
+pub struct Edit<'a> {
+    pub old: &'a str,
+    pub text: &'a str,
+    pub profile: &'a ResolvedProfile,
+    pub user_mode: bool,
+    pub availability: Availability,
+}
+
+impl Edit<'_> {
+    pub fn apply(
+        &self,
+        proxy: CGEventTapProxy,
+        focus: Option<&ax::Focus>,
+        deadline: Instant,
+        current: impl Fn() -> bool,
+        mut cache: impl FnMut(AxFail),
+    ) -> Outcome {
+        let mode = self.profile.mode;
+        if focus.is_some_and(|f| matches!(f.caret, Err(AxFail::Mismatch))) {
+            return Outcome::Failed;
+        }
+        let selected = focus
+            .and_then(|f| f.caret.ok())
+            .is_some_and(|r| r.length > 0);
+        let mut clear = Clear::None;
+        if selected {
+            // Explicitly selected text is not necessarily a suggestion.
+            if mode == FixMode::AxOnly || !self.profile.browser_fix {
+                return Outcome::Failed;
+            }
+            match focus.unwrap().autocomplete(self.old, deadline) {
+                Ok(true) => clear = Clear::Backspace,
+                Err(AxFail::Timeout) => {
+                    cache(AxFail::Timeout);
+                    return Outcome::Failed;
+                }
+                _ => return Outcome::Failed,
+            }
+        } else if !self.old.is_empty() || mode == FixMode::AxOnly {
+            if self.profile.force_clear {
+                clear = Clear::SpaceBackspace;
+            }
+            // Only try a single verified write for long, default slow-mode
+            // expansions. Explicit user injection overrides always win.
+            let bulk = mode == FixMode::InjectSlow
+                && !self.user_mode
+                && self.text.encode_utf16().nth(64).is_some();
+            let try_ax = mode == FixMode::AxOnly
+                || ((mode == FixMode::Auto || bulk) && !self.availability.blocked);
+            if try_ax && !self.availability.hung {
+                let result = focus
+                    .ok_or(AxFail::Unsupported)
+                    .and_then(|f| ax::replace_tail(f, self.old, self.text, deadline, &current));
+                match result {
+                    Ok(()) => return Outcome::Done,
+                    Err(AxFail::Selection | AxFail::Mismatch) => return Outcome::Failed,
+                    Err(AxFail::Unknown) => {
+                        cache(AxFail::Unknown);
                         return Outcome::Unknown;
                     }
+                    Err(e) => cache(e),
                 }
-            } else {
-                super::dlog("  -> inject (AX cached fail / insert-only)");
             }
-            key_inject(proxy, backspaces, text, profile, selection_len)
+            if mode == FixMode::AxOnly {
+                return Outcome::Failed;
+            }
         }
-        FixMode::AxOnly => match ax::replace_tail(old, text, ax_deadline) {
-            Ok(()) => Outcome::Done,
-            Err(ax::AxFail::Unknown) => Outcome::Unknown,
-            Err(_) => Outcome::Failed,
-        },
-        FixMode::InjectFast | FixMode::InjectSlow => {
-            key_inject(proxy, backspaces, text, profile, selection_len)
+
+        if let Some(f) = focus {
+            if f.caret
+                .is_ok_and(|r| r.location < self.old.encode_utf16().count() as isize)
+                && !f.retry_short_caret(self.old, deadline)
+            {
+                return Outcome::Failed;
+            }
+            if deadline.saturating_duration_since(Instant::now())
+                < ax::AX_BUDGET.saturating_sub(Duration::from_millis(45))
+                && f.still_focused(Instant::now() + Duration::from_millis(25)) != Ok(true)
+            {
+                return Outcome::Failed;
+            }
         }
+        let Some(plan) = plan(
+            self.old.chars().count(),
+            self.text,
+            clear,
+            self.profile.select_replace,
+        ) else {
+            return Outcome::Failed;
+        };
+        let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+            return Outcome::Failed;
+        };
+        let delay = if mode == FixMode::InjectSlow {
+            Duration::from_millis(self.profile.delay_ms.max(1))
+        } else {
+            Duration::ZERO
+        };
+        let mut last_check = Instant::now();
+        deliver(
+            &plan,
+            delay,
+            |key, down| make_event(&source, key, down),
+            |ev| ev.post_from_tap(proxy),
+            std::thread::sleep,
+            || {
+                if !current() {
+                    return false;
+                }
+                // Recheck the actual field during long macros, including
+                // changes within one bundle that NSWorkspace cannot see.
+                if last_check.elapsed() >= Duration::from_millis(45) {
+                    last_check = Instant::now();
+                    if let Some(f) = focus {
+                        match f.still_focused(last_check + Duration::from_millis(25)) {
+                            Ok(true) => (),
+                            Err(AxFail::Timeout) => {
+                                cache(AxFail::Timeout);
+                                return false;
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+                true
+            },
+        )
     }
 }
 
-fn key_inject(
-    proxy: CGEventTapProxy,
-    backspaces: usize,
-    text: &str,
-    profile: &ResolvedProfile,
-    selection_len: Option<isize>,
-) -> Outcome {
-    let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return Outcome::Failed;
-    };
-    let delay = if profile.mode == FixMode::InjectSlow {
-        Some(Duration::from_millis(profile.delay_ms.max(1)))
-    } else {
-        None
-    };
-
-    // App điền lại ghost text sau MỌI event (Spotlight): backspace luôn
-    // thua cuộc đua với autocomplete. Chọn ngược bằng Shift+← (tự hủy
-    // ghost) rồi gõ đè lên vùng chọn — không có backspace nào để bị nuốt.
-    if profile.select_replace && backspaces > 0 {
-        if super::debug_enabled() {
-            super::dlog(&format!("  select_replace bs={backspaces}"));
-        }
-        for _ in 0..backspaces {
-            post_key_flags(
-                &source,
-                proxy,
-                KEY_LEFT_ARROW,
-                "",
-                CGEventFlags::CGEventFlagShift,
-                delay,
-            );
-        }
-        post_text_chunks(&source, proxy, text, delay);
-        return Outcome::Done;
-    }
-
-    // Ô nhập có autocomplete (thanh địa chỉ trình duyệt, Spotlight...)
-    // bôi đen phần gợi ý — backspace đầu sẽ nuốt phần bôi đen thay vì ký
-    // tự thật ("bận" thành "baận"). Khi engine đang giữa từ mà có vùng
-    // chọn thì đó chắc chắn là autocomplete (click chuột / phím mũi tên
-    // đều đã reset buffer), nên kiểm tra PHỔ QUÁT qua AX cho mọi app:
-    // gõ một dấu cách thay thế phần bôi đen rồi xóa ngay.
-    // Không đọc được selection (AX câm) → dựa vào cờ browser_fix của
-    // profile: app được đánh dấu hay autocomplete thì thà gửi thừa.
-    if backspaces > 0 {
-        let clear = clear_strategy(profile, selection_len);
-        if super::debug_enabled() {
-            super::dlog(&format!(
-                "  inject bs={backspaces} sel={selection_len:?} clear={clear:?}"
-            ));
-        }
-        match clear {
-            Clear::None => {}
-            Clear::Backspace => post_key(&source, proxy, KEY_BACKSPACE, "", delay),
-            Clear::SpaceBackspace => {
-                post_key(&source, proxy, KEY_SPACE, " ", delay);
-                post_key(&source, proxy, KEY_BACKSPACE, "", delay);
-            }
-        }
-    }
-
-    for _ in 0..backspaces {
-        post_key(&source, proxy, KEY_BACKSPACE, "", delay);
-    }
-
-    post_text_chunks(&source, proxy, text, delay);
-    Outcome::Done
-}
-
-/// Cách hủy phần gợi ý autocomplete đang bôi đen trước khi backspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Clear {
     None,
-    /// Vùng chọn chắc chắn có (AX đọc được): một backspace xóa đúng phần
-    /// gợi ý. Vì là thao tác XÓA, omnibox không gợi ý lại.
     Backspace,
-    /// Không biết có vùng chọn không (AX câm / app nói dối): space ghi
-    /// đè nếu có gợi ý, backspace xóa lại space — trung hòa khi không có.
     SpaceBackspace,
 }
 
-/// `force_clear`: app có ghost text mà AX báo selection = 0 (Spotlight) —
-/// kiểm tra selection vô nghĩa, luôn phải hủy.
-///
-/// Khi AX báo có vùng chọn thì KHÔNG dùng space+backspace: space là thao
-/// tác chèn nên Chrome/Safari gợi ý lại ngay, backspace kế tiếp xóa gợi ý
-/// mới thay vì xóa space → thiếu một backspace thật (bug thực địa: gõ
-/// `thuowngr` trong thanh địa chỉ Chrome ra `thươởng`).
-fn clear_strategy(profile: &ResolvedProfile, selection_len: Option<isize>) -> Clear {
-    match selection_len {
-        _ if profile.force_clear => Clear::SpaceBackspace,
-        Some(len) if len > 0 => Clear::Backspace,
-        Some(_) => Clear::None,
-        None if profile.browser_fix => Clear::SpaceBackspace,
-        None => Clear::None,
-    }
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Key<'a> {
+    code: u16,
+    text: &'a str,
+    shift: bool,
 }
 
-/// Chunk by UTF-16 code units, matching the contract of `CHUNK_UTF16` even
-/// for non-BMP characters in macro expansions.
-fn post_text_chunks(
-    source: &CGEventSource,
-    proxy: CGEventTapProxy,
-    text: &str,
-    delay: Option<Duration>,
-) {
-    let mut chunk = String::new();
-    let mut units = 0;
-    for ch in text.chars() {
-        let ch_units = ch.len_utf16();
-        if !chunk.is_empty() && units + ch_units > CHUNK_UTF16 {
-            post_key(source, proxy, 0, &chunk, delay);
-            chunk.clear();
+fn plan(backspaces: usize, text: &str, clear: Clear, select: bool) -> Option<Vec<Key<'_>>> {
+    let mut keys = Vec::new();
+    let back = Key {
+        code: KEY_BACKSPACE,
+        text: "",
+        shift: false,
+    };
+    if backspaces > MAX_PAIRS {
+        return None;
+    }
+    if select && backspaces > 0 {
+        keys.resize(
+            backspaces,
+            Key {
+                code: KEY_LEFT_ARROW,
+                text: "",
+                shift: true,
+            },
+        );
+    } else if backspaces > 0 {
+        if clear == Clear::SpaceBackspace {
+            keys.push(Key {
+                code: KEY_SPACE,
+                text: " ",
+                shift: false,
+            });
+        }
+        if clear != Clear::None {
+            keys.push(back);
+        }
+        keys.resize(keys.len() + backspaces, back);
+    }
+    let (mut start, mut units) = (0, 0);
+    for (index, c) in text.char_indices() {
+        if units + c.len_utf16() > CHUNK_UTF16 {
+            keys.push(Key {
+                code: 0,
+                text: &text[start..index],
+                shift: false,
+            });
+            if keys.len() >= MAX_PAIRS {
+                return None;
+            }
             units = 0;
+            start = index;
         }
-        chunk.push(ch);
-        units += ch_units;
+        units += c.len_utf16();
     }
-    if !chunk.is_empty() {
-        post_key(source, proxy, 0, &chunk, delay);
+    if start < text.len() {
+        keys.push(Key {
+            code: 0,
+            text: &text[start..],
+            shift: false,
+        });
     }
+    (keys.len() <= MAX_PAIRS).then_some(keys)
 }
 
-/// Gửi một cặp keydown/keyup được đánh dấu MAGIC. `text` không rỗng thì
-/// gắn chuỗi unicode vào keydown (app đọc chuỗi, không quan tâm keycode).
-fn post_key(
-    source: &CGEventSource,
-    proxy: CGEventTapProxy,
-    keycode: u16,
-    text: &str,
-    delay: Option<Duration>,
-) {
-    post_key_flags(
-        source,
-        proxy,
-        keycode,
-        text,
-        CGEventFlags::CGEventFlagNull,
-        delay,
-    );
+fn make_event(source: &CGEventSource, key: Key<'_>, down: bool) -> Result<CGEvent, ()> {
+    let ev = CGEvent::new_keyboard_event(source.clone(), key.code, down)?;
+    if key.shift {
+        ev.set_flags(CGEventFlags::CGEventFlagShift);
+    }
+    if down && !key.text.is_empty() {
+        ev.set_string(key.text);
+    }
+    ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, MAGIC);
+    Ok(ev)
 }
 
-fn post_key_flags(
-    source: &CGEventSource,
-    proxy: CGEventTapProxy,
-    keycode: u16,
-    text: &str,
-    flags: CGEventFlags,
-    delay: Option<Duration>,
-) {
-    for down in [true, false] {
-        let Ok(ev) = CGEvent::new_keyboard_event(source.clone(), keycode, down) else {
-            continue;
+fn deliver<E>(
+    keys: &[Key<'_>],
+    delay: Duration,
+    mut create: impl FnMut(Key<'_>, bool) -> Result<E, ()>,
+    mut post: impl FnMut(E),
+    mut sleep: impl FnMut(Duration),
+    mut current: impl FnMut() -> bool,
+) -> Outcome {
+    let mut pairs = Vec::with_capacity(keys.len());
+    for &key in keys {
+        let Ok(down) = create(key, true) else {
+            return Outcome::Failed;
         };
-        if flags != CGEventFlags::CGEventFlagNull {
-            ev.set_flags(flags);
-        }
-        if !text.is_empty() && down {
-            ev.set_string(text);
-        }
-        ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, MAGIC);
-        ev.post_from_tap(proxy);
+        let Ok(up) = create(key, false) else {
+            return Outcome::Failed;
+        };
+        pairs.push((down, up));
     }
-    if let Some(d) = delay {
-        std::thread::sleep(d);
+    for (i, (down, up)) in pairs.into_iter().enumerate() {
+        if i > 0 && !delay.is_zero() {
+            sleep(delay);
+        }
+        if !current() {
+            return if i == 0 {
+                Outcome::Failed
+            } else {
+                Outcome::Unknown
+            };
+        }
+        post(down);
+        post(up);
     }
+    Outcome::Done
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prepare_all_key_pairs_before_deleting() {
+        let keys = plan(1, "1234567😃", Clear::None, false).unwrap();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[1].text, "1234567");
+        assert_eq!(keys[2].text, "😃");
+        for fail in 0..6 {
+            let mut calls = 0;
+            let r = deliver(
+                &keys,
+                Duration::ZERO,
+                |_, _| {
+                    calls += 1;
+                    if calls == fail + 1 {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| panic!("partial edit"),
+                |_| panic!(),
+                || true,
+            );
+            assert_eq!(r, Outcome::Failed);
+        }
+        assert!(plan(1, &"a".repeat(MAX_PAIRS * 8), Clear::None, false).is_none());
+    }
 
-    fn profile(browser_fix: bool, force_clear: bool) -> ResolvedProfile {
-        ResolvedProfile {
-            browser_fix,
-            force_clear,
-            ..ResolvedProfile::default()
+    #[test]
+    fn long_macro_keeps_delays_between_pairs_only() {
+        let text = format!("{} ", "a".repeat(256));
+        let keys = plan(2, &text, Clear::None, false).unwrap();
+        assert_eq!(keys.len(), 35);
+        let mut wait = Duration::ZERO;
+        let outcome = deliver(
+            &keys,
+            Duration::from_millis(8),
+            |_, _| Ok(()),
+            |_| {},
+            |delay| wait += delay,
+            || true,
+        );
+        assert_eq!(wait, Duration::from_millis(272));
+        assert_eq!(outcome, Outcome::Done);
+    }
+
+    #[test]
+    fn compatibility_order_and_no_trailing_sleep() {
+        for (clear, select, expected) in [
+            (Clear::None, false, vec![51, 51, 0]),
+            (Clear::Backspace, false, vec![51, 51, 51, 0]),
+            (Clear::SpaceBackspace, false, vec![49, 51, 51, 51, 0]),
+            (Clear::None, true, vec![123, 123, 0]),
+        ] {
+            let keys = plan(2, "ươ", clear, select).unwrap();
+            let mut sent = Vec::new();
+            let mut sleeps = 0;
+            let r = deliver(
+                &keys,
+                Duration::from_millis(8),
+                |k, d| Ok((k.code, k.shift, d)),
+                |(code, shift, down)| {
+                    if down {
+                        sent.push(code);
+                    }
+                    assert_eq!(shift, code == 123);
+                },
+                |_| sleeps += 1,
+                || true,
+            );
+            assert_eq!(sent, expected);
+            assert_eq!(sleeps, expected.len() - 1);
+            assert_eq!(r, Outcome::Done);
         }
     }
 
     #[test]
-    fn known_selection_uses_single_backspace() {
-        // Chrome omnibox: "thương" + 20 ký tự gợi ý bôi đen. Space sẽ làm
-        // omnibox gợi ý lại → phải dùng một backspace.
-        assert_eq!(
-            clear_strategy(&profile(true, false), Some(20)),
-            Clear::Backspace
-        );
-        // Không phải app trình duyệt nhưng có vùng chọn giữa từ → vẫn là
-        // autocomplete (click/mũi tên đều đã reset engine).
-        assert_eq!(
-            clear_strategy(&profile(false, false), Some(3)),
-            Clear::Backspace
-        );
-    }
-
-    #[test]
-    fn unknown_selection_keeps_space_backspace_only_for_browsers() {
-        assert_eq!(
-            clear_strategy(&profile(true, false), None),
-            Clear::SpaceBackspace
-        );
-        assert_eq!(clear_strategy(&profile(false, false), None), Clear::None);
-        assert_eq!(clear_strategy(&profile(true, false), Some(0)), Clear::None);
-    }
-
-    #[test]
-    fn force_clear_always_space_backspace() {
-        assert_eq!(
-            clear_strategy(&profile(false, true), Some(0)),
-            Clear::SpaceBackspace
-        );
+    fn context_change_stops_remaining_pairs() {
+        for stop in 0..2 {
+            let mut count = 0;
+            let mut sent = 0;
+            let keys = plan(1, "á", Clear::None, false).unwrap();
+            let result = deliver(
+                &keys,
+                Duration::ZERO,
+                |_, _| Ok(()),
+                |_| sent += 1,
+                |_| panic!(),
+                || {
+                    count += 1;
+                    count <= stop
+                },
+            );
+            assert_eq!(
+                result,
+                if stop == 0 {
+                    Outcome::Failed
+                } else {
+                    Outcome::Unknown
+                }
+            );
+            assert_eq!(sent, 2 * stop);
+        }
     }
 }

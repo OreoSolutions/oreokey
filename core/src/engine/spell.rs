@@ -5,25 +5,21 @@
 //! trước khi bấm `w` thành `dường`) — thà bỏ sót còn hơn phá từ đúng.
 
 use super::syllable::{marked_lower, vowel_indices};
-use super::WordState;
 use super::Tone;
+use super::WordState;
 
 const INITIALS: &[&str] = &[
-    "", "b", "c", "ch", "d", "đ", "g", "gh", "gi", "h", "k", "kh", "l", "m",
-    "n", "ng", "ngh", "nh", "p", "ph", "qu", "r", "s", "t", "th", "tr", "v",
-    "x",
+    "", "b", "c", "ch", "d", "đ", "g", "gh", "gi", "h", "k", "kh", "l", "m", "n", "ng", "ngh",
+    "nh", "p", "ph", "qu", "r", "s", "t", "th", "tr", "v", "x",
 ];
 
 const NUCLEI: &[&str] = &[
     // 1 nguyên âm
-    "a", "ă", "â", "e", "ê", "i", "o", "ô", "ơ", "u", "ư", "y",
-    // 2 nguyên âm
-    "ai", "ao", "au", "ay", "âu", "ây", "eo", "êu", "ia", "iê", "iu", "oa",
-    "oă", "oe", "oi", "ôi", "ơi", "oo", "ua", "uâ", "uê", "ui", "uô", "uơ",
-    "uy", "ưa", "ưi", "ươ", "ưu", "yê",
+    "a", "ă", "â", "e", "ê", "i", "o", "ô", "ơ", "u", "ư", "y", // 2 nguyên âm
+    "ai", "ao", "au", "ay", "âu", "ây", "eo", "êu", "ia", "iê", "iu", "oa", "oă", "oe", "oi", "ôi",
+    "ơi", "oo", "ua", "uâ", "uê", "ui", "uô", "uơ", "uy", "ưa", "ưi", "ươ", "ưu", "yê",
     // 3 nguyên âm
-    "iêu", "yêu", "oai", "oao", "oay", "oeo", "uây", "uôi", "ươi", "ươu",
-    "uya", "uyê", "uyu",
+    "iêu", "yêu", "oai", "oao", "oay", "oeo", "uây", "uôi", "ươi", "ươu", "uya", "uyê", "uyu",
     // Trạng thái trung gian phổ biến khi gõ dở (chờ w/7)
     "uo", "ưo",
 ];
@@ -58,14 +54,12 @@ fn can_become(cluster: &str, valid: &str) -> bool {
 /// khớp bản có dấu: "ie" là tiền tố của "iê", "iêu"). Khác `can_become`
 /// ở chỗ không đòi cùng độ dài.
 fn can_become_prefix(cluster: &str, valid: &str) -> bool {
-    let cc: Vec<char> = cluster.chars().collect();
-    let vc: Vec<char> = valid.chars().collect();
-    if cc.len() > vc.len() {
-        return false;
-    }
-    cc.iter()
-        .zip(vc.iter())
-        .all(|(&c, &v)| c == v || (c == base_of(c) && base_of(v) == c))
+    let mut target = valid.chars();
+    cluster.chars().all(|c| {
+        target
+            .next()
+            .is_some_and(|v| c == v || (c == base_of(c) && base_of(v) == c))
+    })
 }
 
 /// Cụm hiện tại còn có thể trở thành âm tiết hợp lệ bằng cách gõ THÊM
@@ -418,7 +412,9 @@ mod tests {
         // "cla" (cl không phải phụ âm đầu tiếng Việt) → CHẾT.
         let cla = {
             let mut s = WordState::default();
-            for c in "cla".chars() { vni::apply_key(&mut s, c); }
+            for c in "cla".chars() {
+                vni::apply_key(&mut s, c);
+            }
             s
         };
         assert!(!super::is_live_prefix(&cla));

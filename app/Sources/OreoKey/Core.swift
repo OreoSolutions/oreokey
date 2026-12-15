@@ -77,7 +77,23 @@ struct CoreSettings: Codable, Equatable {
     var remember_per_app: Bool
 }
 
+struct MenuSettings: Decodable {
+    let method: String
+    let hotkey: CoreHotkey
+}
+
 enum Core {
+    static func menuSettings() -> MenuSettings? {
+        guard let raw = ok_menu_json_get() else { return nil }
+        defer { ok_str_free(raw) }
+        return try? JSONDecoder().decode(MenuSettings.self, from: Data(String(cString: raw).utf8))
+    }
+
+    static func takeLatinRequest() -> Bool { ok_take_latin_request() }
+    static func setSaveErrorCallback(_ cb: @escaping @convention(c) () -> Void) {
+        ok_set_save_error_callback(cb)
+    }
+
     static func start() -> Bool { ok_start() }
     static func stop() { ok_stop() }
     static func axTrusted() -> Bool { ok_ax_trusted() }
@@ -97,11 +113,13 @@ enum Core {
     static let settingsSaved = Notification.Name("OreoKeySettingsSaved")
 
     @discardableResult
-    static func save(_ settings: CoreSettings) -> Bool {
-        guard let data = try? JSONEncoder().encode(settings),
+    static func save(_ settings: CoreSettings, keepMacros: Bool = false) -> Bool {
+        var snapshot = settings
+        if keepMacros { snapshot.macros = [] }
+        guard let data = try? JSONEncoder().encode(snapshot),
               let json = String(data: data, encoding: .utf8) else { return false }
-        let ok = json.withCString { ok_settings_json_set($0) }
-        if ok { NotificationCenter.default.post(name: settingsSaved, object: nil) }
+        let ok = json.withCString { keepMacros ? ok_options_json_set($0) : ok_settings_json_set($0) }
+        if ok { NotificationCenter.default.post(name: settingsSaved, object: settings) }
         return ok
     }
 
@@ -119,6 +137,26 @@ enum Core {
 
     /// Chuyển mã văn bản giữa các bảng mã tiếng Việt (thuần, không đụng engine gõ).
     static func convert(_ text: String, from: Encoding, to: Encoding) -> String {
+        guard from != to else { return text }
+        // All Vietnamese combining tone and vowel marks are U+0300…U+036F.
+        // Avoid an expensive normalization pass on already composed text.
+        var source = text
+        let (combining, hasNull) = source.withUTF8 { bytes -> (Bool, Bool) in
+            guard let start = bytes.baseAddress else { return (false, false) }
+            let marks = from == .unicode && (memchr(start, 0xCC, bytes.count) != nil
+                || memchr(start, 0xCD, bytes.count) != nil)
+            return (marks, memchr(start, 0, bytes.count) != nil)
+        }
+        if combining { source = source.precomposedStringWithCanonicalMapping }
+        // Preserve embedded NULs across the NUL-terminated C ABI.
+        if hasNull {
+            return source.components(separatedBy: "\0")
+                .map { convertSegment($0, from: from, to: to) }.joined(separator: "\0")
+        }
+        return convertSegment(source, from: from, to: to)
+    }
+
+    private static func convertSegment(_ text: String, from: Encoding, to: Encoding) -> String {
         guard let raw = text.withCString({ ok_convert($0, from.rawValue, to.rawValue) }) else {
             return text
         }

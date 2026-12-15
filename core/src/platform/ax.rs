@@ -1,9 +1,5 @@
-//! Sửa chữ trực tiếp qua Accessibility API: chọn N ký tự trước con trỏ
-//! và ghi đè bằng chuỗi mới trong MỘT thao tác — không backspace, không
-//! thể nháy hay dính chữ. Không phải app nào cũng hỗ trợ; mọi lỗi trả
-//! Err để caller rơi về key injection — except [`AxFail::Unknown`], where a
-//! write may still land and injecting could delete real text.
-
+//! One retained AX element per edit. A known mismatch is not permission
+//! to delete text via synthetic keys. Never replay an uncertain write.
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -46,422 +42,459 @@ extern "C" {
     fn proc_name(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
 }
 
-/// Per-call AX timeout in seconds. The default is ~6s; a hung target app would
-/// then block the event-tap callback (RUNTIME lock held) long enough for
-/// macOS to disable the tap. 0.3s is far above a healthy AX round-trip.
-const AX_TIMEOUT_SECS: f32 = 0.3;
+// One budget for the entire sequence of preflight reads. After selecting
+// text we must finish or collapse the selection, even if reads ran late.
+pub const AX_BUDGET: Duration = Duration::from_millis(200);
+const WRITE_BUDGET: Duration = Duration::from_millis(300);
+const CLEANUP_BUDGET: Duration = Duration::from_millis(50);
 
-/// Total time one tap callback may spend on AX calls before the first write.
-/// Past it the remaining reads are skipped and the edit falls back to keys.
-pub const AX_BUDGET: Duration = Duration::from_millis(600);
-
-/// Timeout for the write calls, set on the element once it has answered
-/// the reads. A write that times out may still land later (outcome
-/// unknown), so waiting longer makes that rarer; healthy apps answer in ms.
-const AX_WRITE_TIMEOUT_SECS: f32 = 1.0;
-
-/// Timeout for the caret restore after a timed-out write: the restore is
-/// queued behind the late write and lands after it, so waiting for the
-/// reply would only stall the tap.
-const AX_CLEANUP_TIMEOUT_SECS: f32 = 0.05;
-
-/// Create the system-wide element with the messaging timeout applied (the
-/// system-wide timeout is the global default for all AX calls in the process).
-unsafe fn create_system_wide() -> AXUIElementRef {
-    let sw = AXUIElementCreateSystemWide();
-    if !sw.is_null() {
-        AXUIElementSetMessagingTimeout(sw, AX_TIMEOUT_SECS);
-    }
-    sw
-}
-
-fn attr(name: &'static str) -> CFString {
-    CFString::from_static_string(name)
-}
-
-/// Lý do AX không dùng được cho lần sửa này.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AxFail {
-    /// Văn bản trước caret khác kỳ vọng — thường do ký tự passthrough
-    /// chưa kịp vào app (gõ nhanh). Tạm thời; đừng cache app là hỏng.
-    Mismatch,
-    /// App không expose text field qua AX / lỗi API. Cache được.
-    Unsupported,
-    /// A write was issued but did not finish cleanly (timed out, or the
-    /// caret could not be put back): the app may still apply it, so
-    /// injecting keys now could delete real text. Drop the edit instead.
-    Unknown,
-}
-
-/// Thay đoạn `old` ngay trước con trỏ bằng `text` — CHỈ khi xác minh
-/// được app thực sự đang hiển thị `old` tại đó. Không xác minh mù:
-/// ký tự passthrough đến app bất đồng bộ, ghi đè mù sẽ nuốt nhầm chữ
-/// (bug thực địa: gõ nhanh "đó" thành "óo").
-/// Reads stop once `deadline` (see [`AX_BUDGET`]) has passed; nothing has
-/// been written then, so falling back to keys is safe.
-pub fn replace_tail(old: &str, text: &str, deadline: Instant) -> Result<(), AxFail> {
-    // AX làm việc theo đơn vị UTF-16.
-    let old_len = old.encode_utf16().count() as isize;
-    let out_of_time = || Instant::now() >= deadline;
-
-    unsafe {
-        if out_of_time() {
-            return Err(AxFail::Unsupported);
-        }
-        let system_wide = create_system_wide();
-        if system_wide.is_null() {
-            return Err(AxFail::Unsupported);
-        }
-        // Giữ ownership để CFRelease khi ra khỏi scope.
-        let _system_wide_guard = CFType::wrap_under_create_rule(system_wide as CFTypeRef);
-
-        let mut focused: CFTypeRef = std::ptr::null();
-        if AXUIElementCopyAttributeValue(
-            system_wide,
-            attr("AXFocusedUIElement").as_concrete_TypeRef(),
-            &mut focused,
-        ) != AX_SUCCESS
-            || focused.is_null()
-        {
-            return Err(AxFail::Unsupported);
-        }
-        let focused_guard = CFType::wrap_under_create_rule(focused);
-        let element = focused_guard.as_CFTypeRef() as AXUIElementRef;
-
-        // Ô focus thuộc CHÍNH OreoKey (cửa sổ Cài đặt): lệnh AX sẽ quay
-        // ngược vào process mình trên thread tap → TSM assert main queue
-        // → crash (bug thực địa: sập khi gõ tiếng Việt vào ô Gõ tắt).
-        // Bơm phím vào chính mình thì an toàn.
-        let mut pid: i32 = 0;
-        if AXUIElementGetPid(element, &mut pid) == AX_SUCCESS && pid == libc::getpid() {
-            return Err(AxFail::Unsupported);
-        }
-
-        if out_of_time() {
-            return Err(AxFail::Unsupported);
-        }
-        // Vị trí con trỏ hiện tại; đòi hỏi không có vùng chọn (selection
-        // nghĩa là trạng thái đã lệch so với buffer của engine).
-        let mut range_value: CFTypeRef = std::ptr::null();
-        if AXUIElementCopyAttributeValue(
-            element,
-            attr("AXSelectedTextRange").as_concrete_TypeRef(),
-            &mut range_value,
-        ) != AX_SUCCESS
-            || range_value.is_null()
-        {
-            return Err(AxFail::Unsupported);
-        }
-        let range_guard = CFType::wrap_under_create_rule(range_value);
-        let mut caret = CFRange {
-            location: 0,
-            length: 0,
-        };
-        if AXValueGetValue(
-            range_guard.as_CFTypeRef(),
-            K_AX_VALUE_TYPE_CFRANGE,
-            &mut caret as *mut CFRange as *mut c_void,
-        ) == 0
-        {
-            return Err(AxFail::Unsupported);
-        }
-        if super::debug_enabled() {
-            super::dlog(&format!(
-                "  ax caret loc={} len={} old_len={old_len}",
-                caret.location, caret.length
-            ));
-        }
-        if caret.length != 0 || caret.location < old_len {
-            return Err(AxFail::Mismatch);
-        }
-
-        let target = CFRange {
-            location: caret.location - old_len,
-            length: old_len,
-        };
-
-        if out_of_time() {
-            return Err(AxFail::Unsupported);
-        }
-        // XÁC MINH: app phải đang thực sự hiển thị `old` ngay trước caret.
-        // Nếu ký tự passthrough trước đó chưa vào app (gõ nhanh), đoạn
-        // này sẽ khác → fallback bơm phím (được xếp hàng đúng thứ tự).
-        match read_string_for_range(element, &target) {
-            Some(actual) if actual == old => {}
-            Some(actual) => {
-                let _ = actual;
-                if super::debug_enabled() {
-                    super::dlog("  ax verify failed");
-                }
-                return Err(AxFail::Mismatch);
-            }
-            // App không hỗ trợ đọc theo range → không xác minh được →
-            // không đủ an toàn để ghi đè.
-            None => {
-                super::dlog("  ax StringForRange unsupported");
-                return Err(AxFail::Unsupported);
-            }
-        }
-        // Last exit before writing: once a write is issued the edit must run
-        // to the end, whatever the budget says.
-        if out_of_time() {
-            return Err(AxFail::Unsupported);
-        }
-        // Chọn đúng đoạn cần thay...
-        let target_value = AXValueCreate(
-            K_AX_VALUE_TYPE_CFRANGE,
-            &target as *const CFRange as *const c_void,
-        );
-        if target_value.is_null() {
-            return Err(AxFail::Unsupported);
-        }
-        let target_guard = CFType::wrap_under_create_rule(target_value);
-        // The element answered the reads: give the writes more time, since
-        // a write that times out may still be applied later.
-        AXUIElementSetMessagingTimeout(element, AX_WRITE_TIMEOUT_SECS);
-        match AXUIElementSetAttributeValue(
-            element,
-            attr("AXSelectedTextRange").as_concrete_TypeRef(),
-            target_guard.as_CFTypeRef(),
-        ) {
-            AX_SUCCESS => {}
-            AX_ERROR_CANNOT_COMPLETE => return Err(abandon(element, caret.location, true)),
-            // Rejected outright: nothing changed, injecting is safe.
-            _ => return Err(AxFail::Unsupported),
-        }
-
-        // Một số app (Chrome...) trả thành công nhưng lờ lệnh chọn vùng —
-        // nếu ghi text lúc đó sẽ CHÈN thay vì THAY. Đọc lại để chắc chắn.
-        let mut check: CFTypeRef = std::ptr::null();
-        let err = AXUIElementCopyAttributeValue(
-            element,
-            attr("AXSelectedTextRange").as_concrete_TypeRef(),
-            &mut check,
-        );
-        if err != AX_SUCCESS || check.is_null() {
-            // The selection may be up: a backspace would eat it.
-            return Err(abandon(
-                element,
-                caret.location,
-                err == AX_ERROR_CANNOT_COMPLETE,
-            ));
-        }
-        let check_guard = CFType::wrap_under_create_rule(check);
-        let mut applied = CFRange {
-            location: 0,
-            length: 0,
-        };
-        if AXValueGetValue(
-            check_guard.as_CFTypeRef(),
-            K_AX_VALUE_TYPE_CFRANGE,
-            &mut applied as *mut CFRange as *mut c_void,
-        ) == 0
-            || applied.location != target.location
-            || applied.length != target.length
-        {
-            if super::debug_enabled() {
-                super::dlog(&format!(
-                    "  ax range set ignored: applied=({},{}) target=({},{})",
-                    applied.location, applied.length, target.location, target.length
-                ));
-            }
-            // The app may still apply the range later (Chromium forwards it
-            // to the renderer asynchronously): put the caret back first.
-            return Err(abandon(element, caret.location, false));
-        }
-
-        // ...và ghi đè bằng chuỗi mới trong một thao tác nguyên tử.
-        let new_len = text.encode_utf16().count() as isize;
-        let replacement = CFString::new(text);
-        let err = AXUIElementSetAttributeValue(
-            element,
-            attr("AXSelectedText").as_concrete_TypeRef(),
-            replacement.as_CFTypeRef(),
-        );
-        if err == AX_ERROR_CANNOT_COMPLETE {
-            // The text may still be replaced. Collapse the selection where
-            // the caret ends up if it is, so neither outcome leaves a
-            // selection for the next key to overwrite.
-            return Err(abandon(element, target.location + new_len, true));
-        }
-        if err != AX_SUCCESS {
-            // App nhận range nhưng từ chối ghi text: khôi phục con trỏ
-            // về vị trí cũ trước khi báo lỗi để fallback không phá vùng chọn.
-            return Err(abandon(element, caret.location, false));
-        }
-
-        // Một số app nhận range (vùng chọn HIỆN LÊN màn hình) nhưng lờ
-        // lệnh ghi AXSelectedText mà vẫn trả success (Telegram Desktop/Qt,
-        // issue #2): tin vào success là kẹt luôn vùng chọn bôi đen, chữ cũ
-        // còn nguyên, người dùng không gõ tiếp được. Đọc lại để chắc text
-        // đã thật sự thay; chưa thay → trả con trỏ về chỗ cũ (hủy vùng
-        // chọn kẹt) rồi báo Unsupported để caller cache và bơm phím.
-        let written = CFRange {
-            location: target.location,
-            length: new_len,
-        };
-        match read_string_for_range(element, &written) {
-            Some(actual) if actual != text => {
-                let _ = actual;
-                if super::debug_enabled() {
-                    super::dlog("  ax write ignored");
-                }
-                return Err(abandon(element, caret.location, false));
-            }
-            // Khớp → ghi thành công thật. Không đọc lại được → không đủ
-            // bằng chứng app nói dối, giữ nguyên hành vi cũ (tin success).
-            _ => {}
-        }
-        Ok(())
-    }
-}
-
-/// Clean up after a write went wrong by collapsing the selection at
-/// `location`. Key injection is safe only if no write timed out (a
-/// timed-out write may still land) and the app confirmed the restore.
-unsafe fn abandon(element: AXUIElementRef, location: isize, timed_out: bool) -> AxFail {
-    if timed_out {
-        AXUIElementSetMessagingTimeout(element, AX_CLEANUP_TIMEOUT_SECS);
-    }
-    if restore_caret(element, location) && !timed_out {
-        AxFail::Unsupported
-    } else {
-        AxFail::Unknown
-    }
-}
-
-/// Đưa con trỏ về `location` (hủy mọi vùng chọn) — dọn dẹp sau khi lệnh
-/// ghi AX thất bại giữa chừng, để fallback bơm phím xóa đúng chữ.
-unsafe fn restore_caret(element: AXUIElementRef, location: isize) -> bool {
-    let restore = CFRange {
-        location,
-        length: 0,
-    };
-    let restore_value = AXValueCreate(
-        K_AX_VALUE_TYPE_CFRANGE,
-        &restore as *const CFRange as *const c_void,
-    );
-    if restore_value.is_null() {
-        return false;
-    }
-    let restore_guard = CFType::wrap_under_create_rule(restore_value);
-    AXUIElementSetAttributeValue(
-        element,
-        attr("AXSelectedTextRange").as_concrete_TypeRef(),
-        restore_guard.as_CFTypeRef(),
-    ) == AX_SUCCESS
-}
-
-/// Đọc chuỗi app đang hiển thị tại `range` (AXStringForRange).
-unsafe fn read_string_for_range(element: AXUIElementRef, range: &CFRange) -> Option<String> {
-    let range_value = AXValueCreate(
-        K_AX_VALUE_TYPE_CFRANGE,
-        range as *const CFRange as *const c_void,
-    );
-    if range_value.is_null() {
-        return None;
-    }
-    let range_guard = CFType::wrap_under_create_rule(range_value);
-    let mut out: CFTypeRef = std::ptr::null();
-    if AXUIElementCopyParameterizedAttributeValue(
-        element,
-        attr("AXStringForRange").as_concrete_TypeRef(),
-        range_guard.as_CFTypeRef(),
-        &mut out,
-    ) != AX_SUCCESS
-        || out.is_null()
-    {
-        return None;
-    }
-    let out_guard = CFType::wrap_under_create_rule(out);
-    let s = out_guard.downcast::<CFString>()?;
-    Some(s.to_string())
-}
-
-/// Đã được cấp quyền Accessibility chưa (Swift dùng cho onboarding).
 pub fn is_trusted() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
-/// Thông tin ô focus, lấy trong MỘT lượt tra cứu AX — callback tap phải
-/// nhanh (WindowServer giao lại event nếu tap phản hồi chậm → phím bị
-/// nhân đôi, bug thực địa "master → masster").
-#[derive(Default)]
-pub struct FocusedInfo {
-    /// Tên process sở hữu ô focus. Khác app frontmost: panel nổi như
-    /// Spotlight nhận phím nhưng không phát sự kiện đổi app.
-    pub proc_name: Option<String>,
-    /// Độ dài vùng chọn (None = không đọc được) — quyết định có cần
-    /// phím hủy gợi ý autocomplete không.
-    pub selection_len: Option<isize>,
-    /// An AX call timed out: the app is busy or hung, and every further AX
-    /// call would cost another timeout.
-    pub hung: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AxFail {
+    Unsupported,
+    Timeout,
+    Mismatch,
+    Selection,
+    Unknown,
 }
 
-/// Skips the remaining reads once `deadline` has passed.
-pub fn focused_info(deadline: Instant) -> FocusedInfo {
-    let mut info = FocusedInfo::default();
-    unsafe {
-        let system_wide = create_system_wide();
-        if system_wide.is_null() {
-            return info;
-        }
-        let _guard = CFType::wrap_under_create_rule(system_wide as CFTypeRef);
-        let mut focused: CFTypeRef = std::ptr::null();
-        let err = AXUIElementCopyAttributeValue(
-            system_wide,
-            attr("AXFocusedUIElement").as_concrete_TypeRef(),
-            &mut focused,
-        );
-        if err != AX_SUCCESS || focused.is_null() {
-            info.hung = err == AX_ERROR_CANNOT_COMPLETE;
-            return info;
-        }
-        let focused_guard = CFType::wrap_under_create_rule(focused);
-        let element = focused_guard.as_CFTypeRef() as AXUIElementRef;
+fn check(err: AXError) -> Result<(), AxFail> {
+    match err {
+        AX_SUCCESS => Ok(()),
+        AX_ERROR_CANNOT_COMPLETE => Err(AxFail::Timeout),
+        _ => Err(AxFail::Unsupported),
+    }
+}
 
-        let mut pid: i32 = 0;
-        if AXUIElementGetPid(element, &mut pid) != AX_SUCCESS {
-            pid = 0;
+fn set_budget(element: &CFType, deadline: Instant) -> Result<(), AxFail> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining < Duration::from_micros(100) {
+        return Err(AxFail::Timeout);
+    }
+    check(unsafe {
+        AXUIElementSetMessagingTimeout(element.as_CFTypeRef(), remaining.as_secs_f32())
+    })
+}
+
+fn attribute(element: &CFType, name: &'static str, deadline: Instant) -> Result<CFType, AxFail> {
+    set_budget(element, deadline)?;
+    let mut out = std::ptr::null();
+    unsafe {
+        check(AXUIElementCopyAttributeValue(
+            element.as_CFTypeRef(),
+            CFString::from_static_string(name).as_concrete_TypeRef(),
+            &mut out,
+        ))?;
+        if out.is_null() {
+            return Err(AxFail::Unsupported);
         }
-        // libproc, not AX: safe for our own pid, so `proc:OreoKey` resolves.
-        if pid > 0 {
-            let mut buf = [0u8; 128];
-            let n = proc_name(pid, buf.as_mut_ptr() as *mut c_void, buf.len() as u32);
-            if n > 0 {
-                info.proc_name = std::str::from_utf8(&buf[..n as usize])
-                    .ok()
-                    .map(String::from);
+        Ok(CFType::wrap_under_create_rule(out))
+    }
+}
+
+fn range_value(range: CFRange) -> Result<CFType, AxFail> {
+    unsafe {
+        let raw = AXValueCreate(K_AX_VALUE_TYPE_CFRANGE, (&range as *const CFRange).cast());
+        if raw.is_null() {
+            return Err(AxFail::Unsupported);
+        }
+        Ok(CFType::wrap_under_create_rule(raw))
+    }
+}
+
+fn focused(deadline: Instant) -> Result<CFType, AxFail> {
+    let system = unsafe {
+        let raw = AXUIElementCreateSystemWide();
+        if raw.is_null() {
+            return Err(AxFail::Unsupported);
+        }
+        CFType::wrap_under_create_rule(raw)
+    };
+    attribute(&system, "AXFocusedUIElement", deadline)
+}
+
+pub struct Focus {
+    element: CFType,
+    pub proc_name: Option<String>,
+    pub caret: Result<CFRange, AxFail>,
+}
+
+impl Focus {
+    pub fn read(deadline: Instant) -> Result<Self, AxFail> {
+        let element = focused(deadline)?;
+        let mut pid = 0;
+        check(unsafe { AXUIElementGetPid(element.as_CFTypeRef(), &mut pid) })?;
+        // AX reads against our own SwiftUI process on the tap thread can
+        // re-enter TSM off the main queue. Inject instead.
+        if pid <= 0 || pid == unsafe { libc::getpid() } {
+            return Err(AxFail::Unsupported);
+        }
+        let mut buf = [0; 128];
+        let n = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        let name = buf
+            .get(..n as usize)
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .map(String::from);
+        let mut focus = Self {
+            element,
+            proc_name: name,
+            caret: Err(AxFail::Unsupported),
+        };
+        focus.caret = focus.selection(deadline);
+        Ok(focus)
+    }
+
+    pub fn still_focused(&self, deadline: Instant) -> Result<bool, AxFail> {
+        Ok(focused(deadline)? == self.element)
+    }
+
+    // Retry only a stale/too-short caret. Fast profiles need the prior
+    // passthrough key to reach the field before trusting this reading.
+    pub fn retry_short_caret(&self, old: &str, deadline: Instant) -> bool {
+        self.still_focused(deadline) == Ok(true)
+            && self.selection(deadline).is_ok_and(|r| {
+                r.length == 0
+                    && r.location >= old.encode_utf16().count() as isize
+                    && verify_tail(self, r, old, deadline).is_ok()
+            })
+    }
+
+    // A browser bundle alone does not identify an omnibox. Check the field
+    // type as well as the actual prefix before touching selected text.
+    pub fn autocomplete(&self, old: &str, deadline: Instant) -> Result<bool, AxFail> {
+        let caret = self.caret?;
+        if caret.length <= 0 {
+            return Ok(false);
+        }
+        let mut known = false;
+        for key in ["AXSubrole", "AXRole", "AXIdentifier"] {
+            match attribute(&self.element, key, deadline) {
+                Ok(value) => {
+                    if let Some(v) = value.downcast::<CFString>() {
+                        if matches!(
+                            v.to_string().as_str(),
+                            "AXSearchField"
+                                | "AXComboBox"
+                                | "AXURLField"
+                                | "address and search bar"
+                                | "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"
+                        ) {
+                            known = true;
+                            break;
+                        }
+                    }
+                }
+                Err(AxFail::Unsupported) => (),
+                Err(e) => return Err(e),
             }
         }
-        // Own window (Settings): AX calls back into this process from the
-        // tap thread; see the same guard in replace_tail.
-        if pid == libc::getpid() || Instant::now() >= deadline {
-            return info;
+        if !known || old.is_empty() {
+            return Ok(false);
         }
-        let mut range_value: CFTypeRef = std::ptr::null();
-        let err = AXUIElementCopyAttributeValue(
-            element,
-            attr("AXSelectedTextRange").as_concrete_TypeRef(),
-            &mut range_value,
-        );
-        info.hung = err == AX_ERROR_CANNOT_COMPLETE;
-        if err == AX_SUCCESS && !range_value.is_null() {
-            let range_guard = CFType::wrap_under_create_rule(range_value);
-            let mut range = CFRange {
-                location: 0,
-                length: 0,
-            };
-            if AXValueGetValue(
-                range_guard.as_CFTypeRef(),
+        // Only a trailing suggestion may be cleared. Some address bars
+        // expose AXValue but not AXStringForRange.
+        let value = attribute(&self.element, "AXValue", deadline)?
+            .downcast::<CFString>()
+            .ok_or(AxFail::Unsupported)?
+            .to_string();
+        if !matches_completion(&value, caret, old) {
+            return Ok(false);
+        }
+        Ok(self.still_focused(deadline)? && self.selection(deadline)? == caret)
+    }
+}
+
+fn matches_completion(value: &str, caret: CFRange, old: &str) -> bool {
+    if caret.length <= 0 || caret.location < 0 || old.is_empty() {
+        return false;
+    }
+    let mut units = value.encode_utf16();
+    let n = old.encode_utf16().count();
+    if (caret.location as usize) < n {
+        return false;
+    }
+    units
+        .by_ref()
+        .skip(caret.location as usize - n)
+        .take(n)
+        .eq(old.encode_utf16())
+        && units.count() == caret.length as usize
+}
+
+trait Field {
+    fn selection(&self, deadline: Instant) -> Result<CFRange, AxFail>;
+    fn string(&self, range: CFRange, deadline: Instant) -> Result<String, AxFail>;
+    fn select(&self, range: CFRange, deadline: Instant) -> Result<(), AxFail>;
+    fn write(&self, text: &str, deadline: Instant) -> Result<(), AxFail>;
+}
+
+impl Field for Focus {
+    fn selection(&self, deadline: Instant) -> Result<CFRange, AxFail> {
+        let value = attribute(&self.element, "AXSelectedTextRange", deadline)?;
+        let mut range = CFRange::init(0, 0);
+        if unsafe {
+            AXValueGetValue(
+                value.as_CFTypeRef(),
                 K_AX_VALUE_TYPE_CFRANGE,
-                &mut range as *mut CFRange as *mut c_void,
-            ) != 0
-            {
-                info.selection_len = Some(range.length);
+                (&mut range as *mut CFRange).cast(),
+            )
+        } == 0
+        {
+            return Err(AxFail::Unsupported);
+        }
+        if range.location < 0 || range.length < 0 {
+            return Err(AxFail::Mismatch);
+        }
+        Ok(range)
+    }
+
+    fn string(&self, range: CFRange, deadline: Instant) -> Result<String, AxFail> {
+        let range = range_value(range)?;
+        set_budget(&self.element, deadline)?;
+        let mut raw = std::ptr::null();
+        unsafe {
+            check(AXUIElementCopyParameterizedAttributeValue(
+                self.element.as_CFTypeRef(),
+                CFString::from_static_string("AXStringForRange").as_concrete_TypeRef(),
+                range.as_CFTypeRef(),
+                &mut raw,
+            ))?;
+            if raw.is_null() {
+                return Err(AxFail::Unsupported);
+            }
+            CFType::wrap_under_create_rule(raw)
+                .downcast::<CFString>()
+                .map(|s| s.to_string())
+                .ok_or(AxFail::Unsupported)
+        }
+    }
+
+    fn select(&self, range: CFRange, deadline: Instant) -> Result<(), AxFail> {
+        let value = range_value(range)?;
+        set_budget(&self.element, deadline)?;
+        check(unsafe {
+            AXUIElementSetAttributeValue(
+                self.element.as_CFTypeRef(),
+                CFString::from_static_string("AXSelectedTextRange").as_concrete_TypeRef(),
+                value.as_CFTypeRef(),
+            )
+        })
+    }
+
+    fn write(&self, text: &str, deadline: Instant) -> Result<(), AxFail> {
+        let value = CFString::new(text);
+        set_budget(&self.element, deadline)?;
+        check(unsafe {
+            AXUIElementSetAttributeValue(
+                self.element.as_CFTypeRef(),
+                CFString::from_static_string("AXSelectedText").as_concrete_TypeRef(),
+                value.as_CFTypeRef(),
+            )
+        })
+    }
+}
+
+fn verify_tail(
+    field: &impl Field,
+    caret: CFRange,
+    old: &str,
+    deadline: Instant,
+) -> Result<CFRange, AxFail> {
+    if caret.length != 0 {
+        return Err(AxFail::Selection);
+    }
+    let len = old.encode_utf16().count() as isize;
+    if caret.location < len {
+        return Err(AxFail::Mismatch);
+    }
+    let range = CFRange::init(caret.location - len, len);
+    if len > 0 && field.string(range, deadline)? != old {
+        return Err(AxFail::Mismatch);
+    }
+    Ok(range)
+}
+
+pub fn replace_tail(
+    focus: &Focus,
+    old: &str,
+    text: &str,
+    deadline: Instant,
+    current: &impl Fn() -> bool,
+) -> Result<(), AxFail> {
+    let mut caret = focus.caret?;
+    let target = match verify_tail(focus, caret, old, deadline) {
+        // A passthrough key can still be on its way. Retry once on the
+        // same element. A failed retry must not enable blind injection.
+        Err(AxFail::Mismatch) => {
+            let mut retry = || {
+                if !focus.still_focused(deadline)? {
+                    return Err(AxFail::Mismatch);
+                }
+                caret = focus.selection(deadline)?;
+                verify_tail(focus, caret, old, deadline)
+            };
+            retry().map_err(|_| AxFail::Mismatch)?
+        }
+        result => result?,
+    };
+    // A slow prefix read can outlive focus changes inside one app.
+    if deadline.saturating_duration_since(Instant::now())
+        < AX_BUDGET.saturating_sub(Duration::from_millis(45))
+        && (focus.still_focused(deadline) != Ok(true) || focus.selection(deadline) != Ok(caret))
+    {
+        return Err(AxFail::Mismatch);
+    }
+    if !current() {
+        return Err(AxFail::Mismatch);
+    }
+    if Instant::now() >= deadline {
+        return Err(AxFail::Timeout);
+    }
+    edit(focus, caret, target, text, current)
+}
+
+fn edit(
+    field: &impl Field,
+    caret: CFRange,
+    target: CFRange,
+    text: &str,
+    current: &impl Fn() -> bool,
+) -> Result<(), AxFail> {
+    let deadline = Instant::now() + WRITE_BUDGET;
+    let abandon = |location, uncertain: bool| {
+        let cleanup = Instant::now() + CLEANUP_BUDGET;
+        let restore = CFRange::init(location, 0);
+        if field.select(restore, cleanup).is_ok()
+            && !uncertain
+            && field.selection(cleanup) == Ok(restore)
+        {
+            AxFail::Unsupported
+        } else {
+            AxFail::Unknown
+        }
+    };
+    match field.select(target, deadline) {
+        Ok(()) => (),
+        Err(AxFail::Timeout) => return Err(abandon(caret.location, true)),
+        Err(e) => return Err(e),
+    }
+    match field.selection(deadline) {
+        Ok(range) if range == target && current() => (),
+        Ok(range) if range == caret && current() => return Err(AxFail::Unsupported),
+        Err(e) => return Err(abandon(caret.location, e == AxFail::Timeout)),
+        _ => return Err(abandon(caret.location, true)),
+    }
+    let written = CFRange::init(target.location, text.encode_utf16().count() as isize);
+    match field.write(text, deadline) {
+        Err(AxFail::Timeout) => {
+            return Err(abandon(
+                written.location.saturating_add(written.length),
+                true,
+            ))
+        }
+        Err(_) => return Err(abandon(caret.location, false)),
+        Ok(()) => (),
+    }
+    // Some apps acknowledge a write without updating the text. A stale
+    // read after a successful write never authorizes a second edit.
+    match field.string(written, deadline) {
+        Ok(actual) if actual == text => Ok(()),
+        Err(AxFail::Unsupported) => Ok(()),
+        Err(AxFail::Timeout) => Err(AxFail::Unknown),
+        _ => Err(abandon(caret.location, true)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    struct Mock {
+        position: Cell<CFRange>,
+        text: Cell<&'static str>,
+        error: Option<AxFail>,
+        writes: Cell<usize>,
+    }
+    impl Field for Mock {
+        fn selection(&self, _: Instant) -> Result<CFRange, AxFail> {
+            Ok(self.position.get())
+        }
+        fn string(&self, _: CFRange, _: Instant) -> Result<String, AxFail> {
+            Ok(self.text.get().into())
+        }
+        fn select(&self, r: CFRange, _: Instant) -> Result<(), AxFail> {
+            self.position.set(r);
+            Ok(())
+        }
+        fn write(&self, _: &str, _: Instant) -> Result<(), AxFail> {
+            self.writes.set(self.writes.get() + 1);
+            if let Some(e) = self.error {
+                return Err(e);
+            }
+            self.text.set("á");
+            Ok(())
+        }
+    }
+    fn field(error: Option<AxFail>) -> Mock {
+        Mock {
+            position: Cell::new(CFRange::init(1, 0)),
+            text: Cell::new("a"),
+            error,
+            writes: Cell::new(0),
+        }
+    }
+
+    #[test]
+    fn only_a_matching_trailing_suggestion_can_be_cleared() {
+        assert!(matches_completion("😃 aBC", CFRange::init(4, 2), "a"));
+        assert!(!matches_completion("😃 aBC", CFRange::init(4, 1), "a"));
+        assert!(!matches_completion("😃 aBC", CFRange::init(4, 2), "o"));
+        assert!(!matches_completion("😃 aBC", CFRange::init(0, 6), "a"));
+    }
+
+    #[test]
+    fn never_select_a_mismatched_tail() {
+        let f = field(None);
+        for (r, old, why) in [
+            (CFRange::init(1, 10), "a", AxFail::Selection),
+            (CFRange::init(0, 0), "a", AxFail::Mismatch),
+            (CFRange::init(1, 0), "o", AxFail::Mismatch),
+        ] {
+            assert_eq!(verify_tail(&f, r, old, Instant::now()), Err(why));
+        }
+        assert_eq!(f.writes.get(), 0);
+    }
+
+    #[test]
+    fn verify_writes_and_restore_on_failure() {
+        for (error, result) in [
+            (None, Ok(())),
+            (Some(AxFail::Timeout), Err(AxFail::Unknown)),
+            (Some(AxFail::Unsupported), Err(AxFail::Unsupported)),
+        ] {
+            let f = field(error);
+            let caret = f.position.get();
+            let target = verify_tail(&f, caret, "a", Instant::now()).unwrap();
+            assert_eq!(edit(&f, caret, target, "á", &|| true), result);
+            assert_eq!(f.writes.get(), 1);
+            if error.is_some() {
+                assert_eq!(f.position.get(), caret);
             }
         }
     }
-    info
+
+    #[test]
+    fn context_changed_after_selection() {
+        let f = field(None);
+        let caret = f.position.get();
+        assert_eq!(
+            edit(&f, caret, CFRange::init(0, 1), "á", &|| false),
+            Err(AxFail::Unknown)
+        );
+        assert_eq!(f.writes.get(), 0);
+        assert_eq!(f.position.get(), caret);
+    }
 }

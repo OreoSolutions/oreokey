@@ -21,10 +21,16 @@ bool ok_ax_trusted(void);
 bool ok_get_enabled(void);
 void ok_set_enabled(bool on);
 void ok_set_suspended(bool on);
+bool ok_take_latin_request(void);
+// Register once. Called on the settings worker on a failed background save.
+void ok_set_save_error_callback(void (*cb)(void));
 
 // Settings dạng JSON (schema: xem core/src/config.rs).
+char *ok_menu_json_get(void);
 char *ok_settings_json_get(void);
 bool ok_settings_json_set(const char *json);
+// Same settings schema, retaining the current macro list.
+bool ok_options_json_set(const char *json);
 
 // Callback khi trạng thái VN/EN đổi (hotkey, đổi app). NULL = hủy đăng ký.
 // Có thể được gọi khi core đang giữ khóa runtime (và từ thread event tap):

@@ -11,7 +11,7 @@ Chạy trước mỗi bản phát hành. Trọng tâm: **không dính chữ, kh�
 ## Gõ cơ bản (mỗi app trong ma trận bên dưới)
 
 Câu chuẩn: `Tôi yêu tiếng nước tôi từ khi mới ra đời` (Telex:
-`Toooi yeeu tieengs nuwowcs tooi tuwf khi mowis ra ddowif` — gõ tự nhiên)
+`Tooi yeeu tieengs nuwowcs tooi tuwf khi mowis ra ddowif` — gõ tự nhiên)
 
 - [ ] Không dính chữ khi gõ nhanh liên tục (~120 wpm burst)
 - [ ] Không nháy rõ rệt khi bỏ dấu (`vieetj` — quan sát lúc gõ `j`)
@@ -37,6 +37,18 @@ Câu chuẩn: `Tôi yêu tiếng nước tôi từ khi mới ra đời` (Telex:
 | Terminal / iTerm2 | inject_fast | ☐ |
 | Spotlight | mặc định | ☐ |
 | Slack / Discord / Telegram | inject_fast | ☐ |
+
+## Kiểm tra hồi quy
+
+- [ ] Gõ VNI `To6i ye6u tie6ng1 nu7o7c1 to6i tu72 khi mo7i1 ra d9o7i2` ra cùng câu chuẩn.
+- [ ] Chọn một đoạn trong ô nhập thường. Gõ tiếp không làm mất ký tự trước vùng chọn.
+- [ ] Thử gợi ý cuối URL và chọn thủ công giữa URL trên Chrome và Safari.
+- [ ] Đổi cửa sổ khi bung macro dài. Không đưa phần còn lại sang app mới.
+- [ ] Nhấn ⌃⇧Space ngay sau Space bung macro. Trạng thái đổi đúng một lần.
+- [ ] Khởi động với bộ gõ Nhật, chuyển sang ABC rồi trở lại Nhật. Chỉ chuyển sang bàn phím Latin khi chủ động bật VN.
+- [ ] Bật nhớ theo app. Dùng cả menu và hotkey qua A → B → A, tắt ghi nhớ rồi kiểm tra lại toàn cục.
+- [ ] Bật viết hoa. `xong. ⌫b` ra `xong.b` và `xong. b⌫c` ra `xong. C`.
+- [ ] Đổi macro cũ, thoát và mở lại để kiểm tra nội dung.
 
 ## Trường hợp đặc biệt
 

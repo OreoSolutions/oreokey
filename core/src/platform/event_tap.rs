@@ -136,12 +136,12 @@ fn callback(proxy: CGEventTapProxy, etype: CGEventType, event: &CGEvent) -> Call
             }
             // Keys were lost while the tap was off; the buffer no longer
             // matches what is on screen.
-            with_runtime(|rt| rt.engine.reset());
+            with_runtime(|rt| rt.reset_context());
             CallbackKeep::Keep
         }
         CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown => {
             // Click chuột: con trỏ có thể đã dời — bỏ theo dõi từ hiện tại.
-            with_runtime(|rt| rt.engine.reset());
+            with_runtime(|rt| rt.reset_context());
             CallbackKeep::Keep
         }
         CGEventType::KeyDown => handle_key(proxy, event),
@@ -156,7 +156,7 @@ fn handle_key(proxy: CGEventTapProxy, event: &CGEvent) -> CallbackKeep {
     // Secure Input can cover password fields. Do this before extracting or
     // logging any event data; debug logs must never become a keylogger.
     if unsafe { IsSecureEventInputEnabled() } != 0 {
-        with_runtime(|rt| rt.engine.reset());
+        with_runtime(|rt| rt.reset_context());
         return CallbackKeep::Keep;
     }
 
@@ -167,13 +167,6 @@ fn handle_key(proxy: CGEventTapProxy, event: &CGEvent) -> CallbackKeep {
         use foreign_types::ForeignType;
         unsafe { CGEventGetTimestamp(event.as_ptr() as *const c_void) }
     };
-    let src_pid = event.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID);
-    if super::debug_enabled() {
-        super::dlog(&format!(
-            "keydown code={keycode} rep={autorepeat} magic={} ts={ev_ts} srcpid={src_pid}",
-            user_data == inject::MAGIC,
-        ));
-    }
     // Bỏ qua event do chính mình bơm ra.
     if user_data == inject::MAGIC {
         return CallbackKeep::Keep;
@@ -181,12 +174,14 @@ fn handle_key(proxy: CGEventTapProxy, event: &CGEvent) -> CallbackKeep {
 
     let flags = event.get_flags();
 
-    with_runtime(|rt| {
+    let identity = key_identity(keycode, flags);
+    let mut pending = None;
+    let action = with_runtime(|rt| {
         // Phím bóng ma: bản sao keydown WindowServer giao lại sau một
         // Replace chậm (cùng keycode, chênh timestamp phần cứng vài chục
         // ms). Nuốt trước mọi xử lý khác. Chỉ khớp phím đã thực sự bị nuốt
         // gần đây nên không đụng phím gõ lặp có chủ đích (≥130ms).
-        if !autorepeat && rt.ghost.is_ghost(keycode, ev_ts) {
+        if !autorepeat && rt.ghost.is_ghost(identity, ev_ts) {
             super::dlog("  ghost re-delivery suppressed");
             return CallbackKeep::Drop;
         }
@@ -194,10 +189,11 @@ fn handle_key(proxy: CGEventTapProxy, event: &CGEvent) -> CallbackKeep {
         if matches_hotkey(&rt.settings.hotkey, keycode, flags) {
             // Holding the hotkey must not toggle (and write to disk) per repeat.
             if !autorepeat {
-                rt.toggle();
-                // Like any swallowed key: if this callback was slow (toggle
-                // writes to disk), a re-delivered copy must not toggle back.
-                rt.ghost.record_drop(keycode, ev_ts);
+                if rt.toggle() {
+                    super::persistence::schedule();
+                }
+                // A re-delivered hotkey must not toggle back.
+                rt.ghost.record_drop(identity, ev_ts);
             }
             return CallbackKeep::Drop;
         }
@@ -211,7 +207,7 @@ fn handle_key(proxy: CGEventTapProxy, event: &CGEvent) -> CallbackKeep {
                 | CGEventFlags::CGEventFlagAlternate
                 | CGEventFlags::CGEventFlagSecondaryFn,
         ) {
-            rt.engine.reset();
+            rt.reset_context();
             return CallbackKeep::Keep;
         }
 
@@ -250,68 +246,146 @@ fn handle_key(proxy: CGEventTapProxy, event: &CGEvent) -> CallbackKeep {
             }
         };
 
+        if input == KeyInput::WordBreak(None) {
+            rt.reset_context();
+            return CallbackKeep::Keep;
+        }
         match rt.engine.on_key(input) {
             Action::PassThrough => CallbackKeep::Keep,
             Action::Replace { old, text } => {
-                // Một lượt tra cứu AX duy nhất: chủ sở hữu thật của ô
-                // focus (Spotlight và panel nổi không đổi app frontmost)
-                // + vùng chọn. Callback phải nhanh — chậm là WindowServer
-                // giao lại event, phím nhân đôi.
-                // Insert-only (old empty) never uses AX nor the selection:
-                // skip the round-trip and resolve the profile by bundle.
-                // A hung app would only time out again: skip AX entirely.
-                let bundle = rt.current_bundle.clone();
-                let ax_deadline = Instant::now() + super::ax::AX_BUDGET;
-                let hung = rt
-                    .ax_hung
-                    .get(&bundle)
-                    .is_some_and(|t| t.elapsed() < inject::AX_RETRY);
-                let finfo = if old.is_empty() || hung {
-                    super::ax::FocusedInfo::default()
-                } else {
-                    super::ax::focused_info(ax_deadline)
+                let recent = |t: &Instant| t.elapsed() < inject::AX_RETRY;
+                let availability = inject::Availability {
+                    hung: rt.ax_hung.get(&rt.current_bundle).is_some_and(recent),
+                    blocked: rt.ax_failed.get(&rt.current_bundle).is_some_and(recent),
                 };
-                if finfo.hung {
-                    super::dlog("  ax timed out, skipping AX for this app");
-                    rt.ax_hung.insert(bundle.clone(), Instant::now());
-                    rt.ax_failed.insert(bundle.clone(), Instant::now());
-                }
-                let profile = rt.profiles.resolve(
-                    &bundle,
-                    &rt.settings.per_app_mode,
-                    finfo.proc_name.as_deref(),
-                );
-                match inject::apply(
-                    proxy,
-                    &old,
-                    &text,
-                    &profile,
-                    &bundle,
-                    &mut rt.ax_failed,
-                    finfo.selection_len,
-                    ax_deadline,
-                ) {
-                    inject::Outcome::Done => {}
-                    inject::Outcome::Failed => {
-                        // The engine has already consumed this key, but no
-                        // replacement was delivered. Preserve the physical
-                        // key and reset our buffer so future edits stay in
-                        // sync.
-                        rt.engine.reset();
-                        return CallbackKeep::Keep;
-                    }
-                    // An AX write may still land: the screen no longer
-                    // matches the buffer, and the physical key must not
-                    // reach the app either (it could overwrite a selection).
-                    inject::Outcome::Unknown => rt.engine.reset(),
-                }
-                // Phím này vừa gây Replace (callback chậm) → là ứng viên bị
-                // WindowServer giao lại. Ghi để nhận diện bản sao sắp tới.
-                rt.ghost.record_drop(keycode, ev_ts);
+                let ax_only = rt.settings.per_app_mode.get(&rt.current_bundle)
+                    == Some(&crate::config::FixMode::AxOnly);
+                pending = Some((
+                    ax_only,
+                    rt.generation,
+                    rt.current_bundle.clone(),
+                    old,
+                    text,
+                    availability,
+                ));
                 CallbackKeep::Drop
             }
         }
-    })
+    });
+    let Some((ax_only, generation, bundle, old, text, availability)) = pending else {
+        return action;
+    };
+
+    let started = Instant::now();
+    let deadline = started + super::ax::AX_BUDGET;
+    let mut failure = None;
+    let focus = if (old.is_empty() && !ax_only) || availability.hung {
+        None
+    } else {
+        match super::ax::Focus::read(deadline) {
+            Ok(f) => {
+                if matches!(f.caret, Err(super::ax::AxFail::Timeout)) {
+                    failure = Some(super::ax::AxFail::Timeout);
+                }
+                Some(f)
+            }
+            Err(e) => {
+                if e == super::ax::AxFail::Timeout {
+                    failure = Some(e);
+                }
+                None
+            }
+        }
+    };
+    let read_us = started.elapsed().as_micros();
+    let Some((profile, user_mode)) = with_runtime(|rt| {
+        (generation == rt.generation).then(|| {
+            (
+                rt.profiles.resolve(
+                    &bundle,
+                    &rt.settings.per_app_mode,
+                    focus.as_ref().and_then(|f| f.proc_name.as_deref()),
+                ),
+                rt.settings.per_app_mode.contains_key(&bundle),
+            )
+        })
+    }) else {
+        return CallbackKeep::Keep;
+    };
+    let edit = inject::Edit {
+        old: &old,
+        text: &text,
+        profile: &profile,
+        user_mode,
+        availability,
+    };
+    let outcome = edit.apply(
+        proxy,
+        focus.as_ref(),
+        deadline,
+        || {
+            with_runtime(|rt| rt.generation == generation)
+                && unsafe { IsSecureEventInputEnabled() == 0 }
+        },
+        |err| failure = Some(err),
+    );
+    if super::debug_enabled() {
+        super::dlog(&format!(
+            "replace mode={:?} result={outcome:?} ax={failure:?} focus_us={read_us} total_us={}",
+            profile.mode,
+            started.elapsed().as_micros()
+        ));
+    }
+    with_runtime(|rt| {
+        if let Some(err) = failure {
+            if matches!(err, super::ax::AxFail::Timeout | super::ax::AxFail::Unknown) {
+                rt.ax_hung.insert(bundle.clone(), Instant::now());
+            }
+            rt.ax_failed.insert(bundle, Instant::now());
+        }
+        if generation == rt.generation {
+            if outcome != inject::Outcome::Done {
+                rt.engine.reset();
+            }
+            if outcome != inject::Outcome::Failed {
+                rt.ghost.record_drop(identity, ev_ts);
+            }
+        }
+    });
+    if outcome == inject::Outcome::Failed {
+        CallbackKeep::Keep
+    } else {
+        CallbackKeep::Drop
+    }
+}
+
+fn key_identity(code: u16, flags: CGEventFlags) -> u64 {
+    let modifiers = CGEventFlags::CGEventFlagControl
+        | CGEventFlags::CGEventFlagShift
+        | CGEventFlags::CGEventFlagAlternate
+        | CGEventFlags::CGEventFlagCommand
+        | CGEventFlags::CGEventFlagSecondaryFn
+        | CGEventFlags::CGEventFlagAlphaShift;
+    u64::from(code) | (flags & modifiers).bits()
+}
+
+#[test]
+fn space_after_macro_is_distinct_from_hotkey() {
+    let mut guard = super::ghost::GhostGuard::new(70);
+    let space = key_identity(49, CGEventFlags::CGEventFlagNull);
+    guard.record_drop(space, 100);
+    assert!(guard.is_ghost(space, 115));
+    assert!(!guard.is_ghost(
+        key_identity(
+            49,
+            CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagShift
+        ),
+        115
+    ));
+    guard.clear();
+    assert!(!guard.is_ghost(space, 115));
+    guard.record_drop(space, 0);
+    assert!(!guard.is_ghost(space, 0));
 }
 
 enum EventText {

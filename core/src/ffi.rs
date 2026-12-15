@@ -5,7 +5,7 @@ use std::ffi::{c_char, CStr, CString};
 
 use crate::config;
 use crate::engine::encoding::{self, Encoding};
-use crate::platform::{ax, event_tap, with_runtime, StatusCallback};
+use crate::platform::{ax, event_tap, persistence, with_runtime, StatusCallback};
 
 fn to_c_string(s: String) -> *mut c_char {
     CString::new(s)
@@ -31,6 +31,7 @@ pub extern "C" fn ok_start() -> bool {
 #[no_mangle]
 pub extern "C" fn ok_stop() {
     event_tap::stop();
+    persistence::flush();
 }
 
 #[no_mangle]
@@ -51,7 +52,25 @@ pub extern "C" fn ok_get_enabled() -> bool {
 
 #[no_mangle]
 pub extern "C" fn ok_set_enabled(on: bool) {
-    with_runtime(|rt| rt.set_enabled(on));
+    if with_runtime(|rt| rt.set_enabled(on)) {
+        persistence::schedule();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ok_take_latin_request() -> bool {
+    with_runtime(|rt| std::mem::take(&mut rt.latin_requested) && rt.effective_enabled())
+}
+
+#[no_mangle]
+pub extern "C" fn ok_set_save_error_callback(cb: Option<persistence::ErrorCallback>) {
+    if let Some(cb) = cb {
+        let _ = persistence::ON_ERROR.set(cb);
+        with_runtime(|_| {});
+        if config::save_blocked() {
+            cb();
+        }
+    }
 }
 
 /// Treo/gỡ treo tiếng Việt khi input source hệ thống đổi sang/khỏi một
@@ -61,10 +80,17 @@ pub extern "C" fn ok_set_suspended(on: bool) {
     with_runtime(|rt| rt.set_suspended(on));
 }
 
+#[no_mangle]
+pub extern "C" fn ok_menu_json_get() -> *mut c_char {
+    let (method, hotkey) =
+        with_runtime(|rt| (rt.settings.method.clone(), rt.settings.hotkey.clone()));
+    to_c_string(serde_json::json!({"method": method,"hotkey": hotkey}).to_string())
+}
+
 /// JSON toàn bộ settings (Swift render UI từ đây).
 #[no_mangle]
 pub extern "C" fn ok_settings_json_get() -> *mut c_char {
-    let json = with_runtime(|rt| serde_json::to_string(&rt.settings).unwrap_or_default());
+    let json = serde_json::to_string(&crate::platform::current_settings()).unwrap_or_default();
     to_c_string(json)
 }
 
@@ -74,26 +100,26 @@ pub extern "C" fn ok_settings_json_get() -> *mut c_char {
 /// `json` must be NULL or a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn ok_settings_json_set(json: *const c_char) -> bool {
+    save_json(json, false)
+}
+
+/// Save options while retaining the writer's latest macro list.
+///
+/// # Safety
+/// `json` must be NULL or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn ok_options_json_set(json: *const c_char) -> bool {
+    save_json(json, true)
+}
+
+unsafe fn save_json(json: *const c_char, keep_macros: bool) -> bool {
     let Some(json) = from_c_str(json) else {
         return false;
     };
     let Ok(settings) = serde_json::from_str::<config::Settings>(json) else {
         return false;
     };
-    // Keep persistence and the in-memory update in the same runtime critical
-    // section. Otherwise a simultaneous hotkey toggle can be overwritten by
-    // this stale settings snapshot after it has already been persisted.
-    with_runtime(|rt| {
-        // `enabled` is owned by the runtime; keep the persisted copy in sync
-        // with the live value rather than the snapshot's.
-        let mut settings = settings;
-        settings.enabled = rt.enabled;
-        if config::save(&settings).is_err() {
-            return false;
-        }
-        rt.apply_settings(settings);
-        true
-    })
+    persistence::apply(settings, keep_macros)
 }
 
 /// Đăng ký callback cập nhật icon menu bar khi trạng thái VN/EN đổi.

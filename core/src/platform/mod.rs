@@ -5,10 +5,11 @@ pub mod ax;
 pub mod event_tap;
 pub mod ghost;
 pub mod inject;
+pub(crate) mod persistence;
 pub mod profiles;
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::config::{self, Settings};
 use crate::engine::Engine;
@@ -18,7 +19,8 @@ use crate::engine::Engine;
 pub type StatusCallback = Option<extern "C" fn(bool)>;
 
 pub struct Runtime {
-    pub settings: Settings,
+    /// Immutable options snapshot. Use snapshot() for the live switch.
+    pub settings: Arc<Settings>,
     pub engine: Engine,
     /// Công tắc tiếng Việt toàn cục.
     pub enabled: bool,
@@ -28,7 +30,9 @@ pub struct Runtime {
     /// Treo tạm vì hệ thống đang ở input method khác (Nhật/Hàn/Trung…):
     /// tiếng Việt coi như tắt nhưng trạng thái người dùng không đổi.
     pub suspended: bool,
+    pub latin_requested: bool,
     pub current_bundle: String,
+    pub generation: u64,
     pub profiles: profiles::Profiles,
     /// Bundle ID → lúc AX bị coi là không dùng được. Hết hạn sau
     /// [`inject::AX_RETRY`] để một lỗi AX thoáng qua không tắt AX cả phiên.
@@ -52,14 +56,19 @@ impl Default for Runtime {
 
 impl Runtime {
     pub fn new() -> Runtime {
-        let settings = config::load();
+        Self::from_settings(config::load())
+    }
+
+    fn from_settings(settings: Settings) -> Runtime {
         let engine = Engine::new(settings.engine_config());
         let mut rt = Runtime {
             enabled: settings.enabled,
             engine,
-            settings,
+            settings: Arc::new(settings),
             per_app_enabled: HashMap::new(),
             suspended: false,
+            latin_requested: false,
+            generation: 0,
             current_bundle: String::new(),
             profiles: profiles::Profiles::load_default(),
             ax_failed: HashMap::new(),
@@ -71,16 +80,42 @@ impl Runtime {
         rt
     }
 
+    pub fn snapshot(&self) -> (Arc<Settings>, bool) {
+        (Arc::clone(&self.settings), self.enabled)
+    }
+
     /// Apply a settings snapshot from Swift. `enabled` is runtime-owned
     /// (hotkey, menu and per-app toggles change it behind the snapshot's
     /// back), so a possibly stale snapshot must not flip it: the live value
     /// wins. `method` is applied as sent — the menu and the Settings picker
     /// both change it only through this setter.
-    pub fn apply_settings(&mut self, mut settings: Settings) {
+    pub fn apply_settings(&mut self, settings: Settings) {
+        let table = (self.settings.macros != settings.macros).then(|| settings.macro_table());
+        self.install(settings, table);
+    }
+
+    fn install(
+        &mut self,
+        mut settings: Settings,
+        table: Option<crate::engine::macros::MacroTable>,
+    ) {
         settings.enabled = self.enabled;
-        self.engine.set_config(settings.engine_config());
-        self.engine.set_macros(settings.macro_table());
-        self.settings = settings;
+        // Overrides belong to one policy. An exclusion must not inherit
+        // the normal remembered switch, and vice versa.
+        self.per_app_enabled.retain(|bundle, _| {
+            let excluded = settings.excluded_apps.contains(bundle);
+            excluded == self.settings.excluded_apps.contains(bundle)
+                && (excluded || settings.remember_per_app)
+        });
+        let cfg = settings.engine_config();
+        if self.engine.config() != &cfg {
+            self.engine.set_config(cfg);
+        }
+        if let Some(table) = table {
+            self.engine.set_macros(table);
+        }
+        self.reset_context();
+        self.settings = Arc::new(settings);
         self.notify_status();
     }
 
@@ -95,52 +130,41 @@ impl Runtime {
         self.enabled && !self.settings.excluded_apps.contains(&self.current_bundle)
     }
 
-    /// Người dùng chủ động bật/tắt (menu bar): đặt trạng thái toàn cục,
-    /// xóa override của app hiện tại để không gây bất ngờ.
-    /// In an excluded app the global switch cannot change what the user
-    /// sees, so (like the hotkey) only this app is switched.
-    pub fn set_enabled(&mut self, on: bool) {
+    /// Returns true if the caller should persist the global switch.
+    pub fn set_enabled(&mut self, on: bool) -> bool {
+        self.latin_requested = on && self.suspended;
         self.suspended = false;
-        if self.settings.excluded_apps.contains(&self.current_bundle) {
+        let local = self.settings.remember_per_app
+            || self.settings.excluded_apps.contains(&self.current_bundle);
+        if local {
             self.per_app_enabled.insert(self.current_bundle.clone(), on);
         } else {
             self.enabled = on;
-            self.per_app_enabled.remove(&self.current_bundle);
-            self.persist_enabled();
         }
-        self.engine.reset();
+        self.reset_context();
         self.notify_status();
+        !local
     }
 
-    /// Hotkey: đảo trạng thái của ngữ cảnh hiện tại.
-    pub fn toggle(&mut self) {
-        let now = !self.effective_enabled();
-        self.suspended = false;
-        if self.settings.remember_per_app
-            || self.settings.excluded_apps.contains(&self.current_bundle)
-        {
-            self.per_app_enabled
-                .insert(self.current_bundle.clone(), now);
-        } else {
-            self.enabled = now;
-            self.persist_enabled();
-        }
+    pub fn toggle(&mut self) -> bool {
+        self.set_enabled(!self.effective_enabled())
+    }
+
+    pub fn reset_context(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.engine.reset();
-        self.notify_status();
+        self.ghost.clear();
     }
 
     pub fn app_changed(&mut self, bundle: String) {
         if bundle != self.current_bundle {
+            if self.latin_requested {
+                self.latin_requested = false;
+                self.suspended = true;
+            }
             self.current_bundle = bundle;
-            self.engine.reset();
+            self.reset_context();
             self.notify_status();
-        }
-    }
-
-    fn persist_enabled(&mut self) {
-        self.settings.enabled = self.enabled;
-        if config::save(&self.settings).is_err() {
-            dlog("settings persistence failed");
         }
     }
 
@@ -150,8 +174,9 @@ impl Runtime {
         if self.suspended == on {
             return;
         }
+        self.latin_requested = false;
         self.suspended = on;
-        self.engine.reset();
+        self.reset_context();
         self.notify_status();
     }
 
@@ -164,6 +189,14 @@ impl Runtime {
     }
 }
 
+/// Clone large macro lists outside the tap mutex.
+pub(crate) fn current_settings() -> Settings {
+    let (options, enabled) = with_runtime(|rt| rt.snapshot());
+    let mut snapshot = (*options).clone();
+    snapshot.enabled = enabled;
+    snapshot
+}
+
 /// Chạy closure với runtime (khởi tạo lười ở lần chạm đầu tiên).
 pub fn with_runtime<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
     let mut guard = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -171,50 +204,8 @@ pub fn with_runtime<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
     f(rt)
 }
 
-/// Whether diagnostic logging is enabled. Callers on the event-tap hot path
-/// must check this before formatting a message or extracting event text.
-pub fn debug_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("OREOKEY_DEBUG").is_ok())
-}
-
-/// Log chẩn đoán, bật bằng OREOKEY_DEBUG=1. Log ghi keycode, cờ autorepeat
-/// và timestamp của từng phím nhưng KHÔNG ghi ký tự/văn bản gõ; chỉ bật
-/// khi chẩn đoán và không bao giờ khi Secure Input đang bật.
-pub fn dlog(msg: &str) {
-    use std::io::Write;
-    use std::sync::{Mutex, OnceLock};
-
-    if !debug_enabled() {
-        return;
-    }
-    static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
-    let file = FILE.get_or_init(|| {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let path = config::config_dir().join("debug.log");
-        let _ = std::fs::create_dir_all(config::config_dir());
-        let truncate = std::fs::metadata(&path)
-            .map(|m| m.len() > 1_048_576)
-            .unwrap_or(false);
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(!truncate)
-            .truncate(truncate)
-            .mode(0o600)
-            .open(&path)
-            .ok()?;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        Some(Mutex::new(file))
-    });
-    let Some(file) = file else {
-        return;
-    };
-    if let Ok(mut f) = file.lock() {
-        let _ = writeln!(f, "{msg}");
-    }
-}
+mod diagnostics;
+pub use diagnostics::{debug_enabled, dlog};
 
 #[cfg(test)]
 mod tests {
@@ -222,30 +213,12 @@ mod tests {
 
     #[test]
     fn menu_toggle_in_excluded_app_leaves_global_switch_alone() {
-        // A regression would persist settings: keep that away from the
-        // real config dir. No other test reads HOME.
-        std::env::set_var(
-            "HOME",
-            std::env::temp_dir().join(format!("oreokey-rt-{}", std::process::id())),
-        );
-        let settings = Settings {
+        let mut rt = Runtime::from_settings(Settings {
             enabled: false,
             excluded_apps: vec!["excluded".into()],
             ..Settings::default()
-        };
-        let mut rt = Runtime {
-            engine: Engine::new(settings.engine_config()),
-            enabled: false,
-            settings,
-            per_app_enabled: HashMap::new(),
-            suspended: false,
-            current_bundle: "excluded".into(),
-            profiles: profiles::Profiles::default(),
-            ax_failed: HashMap::new(),
-            ax_hung: HashMap::new(),
-            status_cb: None,
-            ghost: ghost::GhostGuard::new(1),
-        };
+        });
+        rt.app_changed("excluded".into());
         rt.set_enabled(true);
         assert!(rt.effective_enabled(), "on in this app");
         assert!(!rt.enabled, "global switch untouched");
@@ -255,29 +228,16 @@ mod tests {
 
     #[test]
     fn suspension_hides_vietnamese_without_touching_user_state() {
-        std::env::set_var(
-            "HOME",
-            std::env::temp_dir().join(format!("oreokey-rt-susp-{}", std::process::id())),
-        );
-        let settings = Settings::default();
-        let mut rt = Runtime {
-            engine: Engine::new(settings.engine_config()),
-            enabled: true,
-            settings,
-            per_app_enabled: HashMap::new(),
-            suspended: false,
-            current_bundle: "app".into(),
-            profiles: profiles::Profiles::default(),
-            ax_failed: HashMap::new(),
-            ax_hung: HashMap::new(),
-            status_cb: None,
-            ghost: ghost::GhostGuard::new(1),
-        };
+        let mut rt = Runtime::from_settings(Settings::default());
+        rt.app_changed("app".into());
         rt.set_suspended(true);
         assert!(!rt.effective_enabled(), "off while another IME is selected");
         assert!(rt.enabled, "user's switch untouched");
         rt.set_suspended(false);
-        assert!(rt.effective_enabled(), "back on when returning to a Latin layout");
+        assert!(
+            rt.effective_enabled(),
+            "back on when returning to a Latin layout"
+        );
         // Hotkey lúc đang treo = "tôi muốn gõ tiếng Việt": gỡ treo và bật
         // (Swift sẽ ép input source về ABC như mọi lần bật).
         rt.set_suspended(true);
@@ -285,5 +245,65 @@ mod tests {
         assert!(!rt.suspended);
         assert!(rt.effective_enabled());
     }
+}
 
+#[cfg(test)]
+mod switching {
+    use super::*;
+
+    fn sample() -> Runtime {
+        let mut rt = Runtime::from_settings(Settings {
+            remember_per_app: true,
+            ..Default::default()
+        });
+        rt.app_changed("A".into());
+        rt
+    }
+
+    #[test]
+    fn switching_apps_cancels_queued_ime_change() {
+        let mut rt = sample();
+        rt.set_suspended(true);
+        rt.toggle();
+        assert!(rt.latin_requested);
+        rt.app_changed("B".into());
+        assert!(!rt.latin_requested);
+        assert!(!rt.effective_enabled());
+        rt.set_suspended(false);
+        assert!(rt.effective_enabled());
+    }
+
+    #[test]
+    fn disabling_memory_removes_stale_overrides() {
+        let mut rt = sample();
+        rt.toggle();
+        assert!(!rt.effective_enabled());
+        rt.apply_settings(Settings::default());
+        assert!(rt.effective_enabled());
+        rt.toggle();
+        assert!(!rt.effective_enabled());
+        rt.toggle();
+        assert!(rt.effective_enabled());
+    }
+
+    #[test]
+    fn menu_and_hotkey_share_scope() {
+        let mut rt = sample();
+        rt.set_enabled(false);
+        rt.app_changed("B".into());
+        assert!(rt.effective_enabled());
+        rt.app_changed("A".into());
+        assert!(!rt.effective_enabled());
+        rt.toggle();
+        assert!(rt.effective_enabled());
+        let mut s = (*rt.settings).clone();
+        s.excluded_apps.push("A".into());
+        rt.apply_settings(s);
+        assert!(!rt.effective_enabled());
+        rt.toggle();
+        assert!(rt.effective_enabled());
+        rt.toggle();
+        rt.apply_settings(Settings::default());
+        assert!(rt.effective_enabled());
+    }
 }

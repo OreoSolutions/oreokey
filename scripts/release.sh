@@ -32,9 +32,6 @@ BRANCH="$(git rev-parse --abbrev-ref HEAD)"
     || { echo "❌ Phải phát hành từ nhánh main (đang ở '$BRANCH')."; exit 1; }
 [[ -z "$(git status --porcelain)" ]] \
     || { echo "❌ Cây làm việc chưa sạch — commit/stash trước khi phát hành."; exit 1; }
-if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
-    echo "❌ Tag v$VERSION đã tồn tại."; exit 1
-fi
 # HEAD phải đúng bằng origin/main: không phát hành commit chưa đẩy hay bản cũ.
 git fetch origin main --tags --quiet \
     || { echo "❌ git fetch origin thất bại — kiểm tra mạng/quyền."; exit 1; }
@@ -43,6 +40,13 @@ git fetch origin main --tags --quiet \
 command -v gh >/dev/null || { echo "❌ Thiếu gh CLI."; exit 1; }
 gh auth status >/dev/null 2>&1 || { echo "❌ gh chưa đăng nhập (chạy: gh auth login)."; exit 1; }
 
+if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+    echo "❌ Tag v$VERSION đã tồn tại."; exit 1
+fi
+./scripts/check-typing.sh
+[[ -z "$(git status --porcelain)" ]] || { echo "Kiểm tra lại thay đổi sau khi test."; exit 1; }
+
+PUBLISHED=0
 TAGGED=0
 NOTES=""
 on_exit() {
@@ -50,7 +54,9 @@ on_exit() {
     [[ -n "$NOTES" ]] && rm -f "$NOTES"
     [[ $rc -eq 0 ]] && return
     echo "" >&2
-    if [[ $TAGGED -eq 1 ]]; then
+    if [[ $PUBLISHED -eq 1 ]]; then
+        echo "Bản phát hành đã lên main. Kiểm tra riêng website và Homebrew, giữ nguyên tag." >&2
+    elif [[ $TAGGED -eq 1 ]]; then
         echo "❌ Lỗi SAU khi tạo tag v$VERSION. Khôi phục:" >&2
         echo "   gh release delete v$VERSION --cleanup-tag --yes   # nếu release đã tạo (xóa luôn tag remote)" >&2
         echo "   git push origin :refs/tags/v$VERSION              # nếu tag đã đẩy mà chưa có release" >&2
@@ -107,6 +113,7 @@ gh release create "v$VERSION" dist/OreoKey.dmg \
 
 # --- 8. Đẩy appcast + version bump lên main -------------------------------
 git push origin HEAD:main
+PUBLISHED=1
 
 # --- 9. Sync changelog sang repo website rồi đẩy lên main (Vercel tự deploy
 #        theo git push). Repo website mặc định nằm cạnh repo app; đặt
@@ -120,6 +127,9 @@ sync_website_changelog() {
     branch="$(git -C "$WEBSITE_DIR" rev-parse --abbrev-ref HEAD)"
     [[ "$branch" == "main" ]] \
         || { echo "  ⚠ Repo website đang ở nhánh '$branch' (cần main) — sync changelog thủ công."; return; }
+    local dirty
+    dirty="$(git -C "$WEBSITE_DIR" status --porcelain)" || return 1
+    [[ -z "$dirty" ]] || { echo "  ⚠ Website có thay đổi cục bộ. Bỏ qua đồng bộ."; return; }
     node "$WEBSITE_DIR/scripts/sync-changelog.mjs" "$ROOT/CHANGELOG.md" \
         || { echo "  ⚠ Chạy sync-changelog.mjs thất bại — sync changelog thủ công."; return; }
     if git -C "$WEBSITE_DIR" diff --quiet -- src/docs/changelog.md; then
@@ -132,24 +142,24 @@ sync_website_changelog() {
         && echo "  Website: đã đẩy changelog v$VERSION lên main — Vercel sẽ tự deploy." \
         || echo "  ⚠ Commit/push changelog sang website thất bại — sync thủ công."
 }
-sync_website_changelog
+sync_website_changelog || echo "  ⚠ Cần đồng bộ website thủ công."
 
 # --- 10. Cập nhật cask Homebrew (tap OreoSolutions/homebrew-tap). Lỗi ở bước
 #         này cũng không hủy release — chỉ cảnh báo để sửa tay.
 update_homebrew_cask() {
     local tap_dir sha
-    tap_dir="$(mktemp -d)"
-    sha="$(shasum -a 256 dist/OreoKey.dmg | cut -d' ' -f1)"
+    tap_dir="$(mktemp -d)" || return 1
+    sha="$(shasum -a 256 dist/OreoKey.dmg | cut -d' ' -f1)" || return 1
     git clone -q --depth 1 "https://github.com/OreoSolutions/homebrew-tap.git" "$tap_dir" \
         || { echo "  ⚠ Không clone được homebrew-tap — cập nhật cask thủ công (version $VERSION, sha256 $sha)."; return; }
     sed -i '' -e "s/^  version \".*\"/  version \"$VERSION\"/" \
-              -e "s/^  sha256 \".*\"/  sha256 \"$sha\"/" "$tap_dir/Casks/oreokey.rb"
+              -e "s/^  sha256 \".*\"/  sha256 \"$sha\"/" "$tap_dir/Casks/oreokey.rb" || return 1
     git -C "$tap_dir" commit -qam "oreokey $VERSION" \
         && git -C "$tap_dir" push -q origin HEAD:main \
         && echo "  Homebrew: cask oreokey → $VERSION." \
         || echo "  ⚠ Đẩy cask lên homebrew-tap thất bại — cập nhật thủ công (sha256 $sha)."
     rm -rf "$tap_dir"
 }
-update_homebrew_cask
+update_homebrew_cask || echo "  ⚠ Cần cập nhật Homebrew thủ công."
 
 echo "✅ Đã phát hành OreoKey v$VERSION — DMG đã ký + notarize, appcast đã cập nhật."

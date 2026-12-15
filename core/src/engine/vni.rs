@@ -62,7 +62,10 @@ pub fn apply_key(state: &mut WordState, c: char) {
             // thành ở nhánh trên, nên 7 lặp ở đây là hủy như Telex "thuoww".
             let before_horned_o = |i: usize| {
                 state.letters[i].base == 'u'
-                    && state.letters.get(i + 1).is_some_and(|n| n.base == 'o' && n.horn)
+                    && state
+                        .letters
+                        .get(i + 1)
+                        .is_some_and(|n| n.base == 'o' && n.horn)
             };
             if let Some(i) = (0..state.letters.len()).rev().find(|&i| {
                 let l = &state.letters[i];
@@ -117,7 +120,7 @@ pub fn apply_key(state: &mut WordState, c: char) {
 /// chưa có nguyên âm chính) sinh âm tiết bất khả và bị spell gate khôi
 /// phục — hành vi cuối cùng vẫn đúng mà không cần lặp lại luật loại trừ.
 fn rpos(state: &WordState, pred: impl Fn(&Letter) -> bool) -> Option<usize> {
-    state.letters.iter().rposition(|l| pred(l))
+    state.letters.iter().rposition(pred)
 }
 
 #[cfg(test)]
@@ -220,7 +223,7 @@ mod tests {
         assert_eq!(v("huo77"), "huo7");
         assert_eq!(v("khuo77"), "khuo7");
         assert_eq!(v("quo77"), "quo7"); // như Telex "quoww" → "quow"
-        // Không hồi quy: móc tách, cặp ươ, nâng "uơ" khi có chữ theo sau.
+                                        // Không hồi quy: móc tách, cặp ươ, nâng "uơ" khi có chữ theo sau.
         assert_eq!(v("u7o7"), "ươ");
         assert_eq!(v("thu7o7"), "thươ");
         assert_eq!(v("thuo7"), "thuơ");

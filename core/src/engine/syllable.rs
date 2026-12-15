@@ -20,8 +20,7 @@ pub fn vowel_indices(letters: &[Letter]) -> Vec<usize> {
             && !l.has_mark()
             && i > 0
             && letters[i - 1].base == 'q'
-            && (i + 1 == letters.len()
-                || letters[i + 1..].iter().any(|x| x.is_vowel()))
+            && (i + 1 == letters.len() || letters[i + 1..].iter().any(|x| x.is_vowel()))
         {
             continue;
         }
@@ -63,7 +62,7 @@ fn main_cluster(letters: &[Letter]) -> Option<(Vec<usize>, bool)> {
 ///    kiểu mới đặt nguyên âm sau; 3 → nguyên âm giữa.
 fn tone_index(letters: &[Letter], modern: bool) -> Option<usize> {
     let (run, has_final) = main_cluster(letters)?;
-    if let Some(&i) = run.iter().filter(|&&i| letters[i].has_mark()).last() {
+    if let Some(&i) = run.iter().rfind(|&&i| letters[i].has_mark()) {
         return Some(i);
     }
     if has_final {
@@ -125,9 +124,7 @@ fn toned(v: char, t: Tone) -> char {
 
 /// Render toàn bộ từ, giữ nguyên hoa/thường của từng phím gốc.
 pub fn render_letters(state: &WordState, modern: bool) -> String {
-    let ti = state
-        .tone
-        .and_then(|_| tone_index(&state.letters, modern));
+    let ti = state.tone.and_then(|_| tone_index(&state.letters, modern));
     let mut out = String::new();
     for (i, l) in state.letters.iter().enumerate() {
         let mut ch = marked_lower(l);

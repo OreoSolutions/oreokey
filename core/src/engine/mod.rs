@@ -168,7 +168,11 @@ impl WordState {
     pub(crate) fn is_open_uo(&self, u: usize) -> bool {
         u + 2 == self.letters.len()
             && matches!(
-                self.letters[..u].iter().map(|l| l.base).collect::<String>().as_str(),
+                self.letters[..u]
+                    .iter()
+                    .map(|l| l.base)
+                    .collect::<String>()
+                    .as_str(),
                 "th" | "h" | "kh"
             )
     }
@@ -229,6 +233,9 @@ pub struct Engine {
     macros: macros::MacroTable,
     /// Chuỗi phím gốc của từ hiện tại.
     raw: String,
+    // Thousands of alternating tone keys can still render as one vowel.
+    // Cache the parsed state only for long histories. Keep raw for Escape.
+    long_state: Option<WordState>,
     /// Văn bản từ hiện tại như app đích đang hiển thị.
     last_render: String,
     /// Từ hiện tại đã bị phát hiện không phải tiếng Việt — hiển thị
@@ -245,6 +252,9 @@ pub struct Engine {
     /// che từ, tới khi xóa về chỗ khớp lại hoặc ngắt từ.
     untracked: bool,
     cap_state: CapState,
+    cap_before_word: CapState,
+    // Only separators after the last completed word can be undone.
+    cap_gap: Vec<CapState>,
     /// Từ vừa chốt bằng ký tự thật, còn nối lại được: Backspace xóa hết
     /// ký tự ngắt sau nó thì engine tiếp tục từ đó (`go go⌫⌫⌫x` → `go gõ`).
     prev: Option<PrevWord>,
@@ -255,6 +265,7 @@ struct PrevWord {
     raw: String,
     last_render: String,
     raw_mode: bool,
+    cap_before_word: CapState,
     frozen_prefix: Option<FrozenPrefix>,
     /// Số ký tự ngắt đã gõ sau từ (space, dấu câu…) — mỗi Backspace trừ 1.
     gap: usize,
@@ -272,11 +283,14 @@ impl Engine {
             cfg,
             macros: macros::MacroTable::default(),
             raw: String::new(),
+            long_state: None,
             last_render: String::new(),
             raw_mode: false,
             frozen_prefix: None,
             untracked: false,
             cap_state: CapState::None,
+            cap_before_word: CapState::None,
+            cap_gap: Vec::new(),
             prev: None,
         }
     }
@@ -296,6 +310,13 @@ impl Engine {
 
     /// Chốt/hủy từ hiện tại (đổi app, click chuột, di chuyển con trỏ...).
     pub fn reset(&mut self) {
+        self.cap_before_word = CapState::None;
+        self.cap_gap.clear();
+        self.clear_word();
+    }
+
+    fn clear_word(&mut self) {
+        self.long_state = None;
         self.raw.clear();
         self.last_render.clear();
         self.raw_mode = false;
@@ -318,6 +339,9 @@ impl Engine {
     pub fn on_key(&mut self, k: KeyInput) -> Action {
         match k {
             KeyInput::Char(c) => {
+                if self.last_render.is_empty() {
+                    self.cap_before_word = self.cap_state;
+                }
                 let capitalize = self.cfg.auto_capitalize
                     && self.cap_state == CapState::Ready
                     && self.raw.is_empty()
@@ -366,11 +390,15 @@ impl Engine {
                         raw: self.raw.clone(),
                         last_render: self.last_render.clone(),
                         raw_mode: self.raw_mode,
+                        cap_before_word: self.cap_before_word,
                         frozen_prefix: self.frozen_prefix.clone(),
                         gap: 1,
                     }),
                     // Thêm một ký tự ngắt nữa sau từ đã nhớ.
-                    Some(_) => self.prev.take().map(|p| PrevWord { gap: p.gap + 1, ..p }),
+                    Some(_) => self.prev.take().map(|p| PrevWord {
+                        gap: p.gap + 1,
+                        ..p
+                    }),
                     None => None,
                 };
                 let next_cap = match (ch, self.cap_state) {
@@ -390,9 +418,8 @@ impl Engine {
                             .then(|| self.macros.expand(&self.last_render))
                             .flatten()
                             .or_else(|| {
-                                (self.cfg.censor_enabled
-                                    && censor::is_profane(&self.last_render))
-                                .then(|| censor::mask(&self.last_render))
+                                (self.cfg.censor_enabled && censor::is_profane(&self.last_render))
+                                    .then(|| censor::mask(&self.last_render))
                             });
                         match replacement {
                             Some(mut text) => {
@@ -407,7 +434,15 @@ impl Engine {
                     }
                     _ => Action::PassThrough,
                 };
-                self.reset();
+                if self.cfg.auto_capitalize && ch.is_some() {
+                    if !self.last_render.is_empty() || self.cap_gap.len() >= 64 {
+                        self.cap_gap.clear();
+                    }
+                    self.cap_gap.push(self.cap_state);
+                    self.clear_word();
+                } else {
+                    self.reset();
+                }
                 self.cap_state = next_cap;
                 // Màn hình đã đổi (gõ tắt / che từ) thì phím gốc không còn
                 // khớp — không nối lại.
@@ -420,7 +455,12 @@ impl Engine {
     }
 
     fn on_char(&mut self, c: char) -> Action {
-        if self.untracked && !self.raw_mode {
+        if self.raw_mode {
+            self.raw.push(c);
+            self.last_render.push(c);
+            return Action::PassThrough;
+        }
+        if self.untracked {
             // Từ mất dấu: giữ nguyên chữ trên màn hình, phần gõ thêm literal.
             self.raw_mode = true;
             self.frozen_prefix = Some(FrozenPrefix {
@@ -431,7 +471,12 @@ impl Engine {
         // Chặt giữ nguyên cơ chế cũ. Ở hai mức dưới, chỉ bảo toàn khi phần
         // trước đã là một âm tiết có biến đổi hợp lệ; nhờ vậy từ tiếng Anh
         // thuần không vô tình được "đóng băng".
-        let previous = (!self.raw_mode).then(|| self.build_state(&self.raw));
+        let cached = self.long_state.take();
+        let previous = (!self.raw_mode && self.cfg.spell_mode != SpellMode::Strict).then(|| {
+            cached
+                .clone()
+                .unwrap_or_else(|| self.build_state(&self.raw))
+        });
         // `à` + a trước hết render thành `ầ`; nếu gõ thêm a, Telex vốn hủy
         // mũ và spell gate trả về `afaa`. Ở hai mức thấp, coi đây là kéo dài
         // nguyên âm: bỏ phím a trung gian đã tạo mũ, rồi giữ `à` + a. Chỉ áp
@@ -456,7 +501,6 @@ impl Engine {
         if literal_toned_vowel_tail {
             self.raw.pop();
         }
-        let raw_len_before = self.raw.chars().count();
         let keep_completed_prefix = !self.raw_mode
             && self.cfg.spell_mode != SpellMode::Strict
             && previous.as_ref().is_some_and(|previous| {
@@ -469,11 +513,16 @@ impl Engine {
             self.raw_mode = true;
             self.frozen_prefix = Some(FrozenPrefix {
                 render,
-                raw_len: raw_len_before,
+                raw_len: self.raw.chars().count() - 1,
             });
             self.raw_mode_text()
         } else {
-            let (text, restored, state) = self.render_word(&self.raw);
+            let (text, restored, state) = if let Some(mut state) = cached {
+                self.apply_key(&mut state, c);
+                self.render_state(&self.raw, state)
+            } else {
+                self.render_word(&self.raw)
+            };
             if keep_completed_prefix
                 && !spell::is_acceptable(&state, true)
                 // Chỉ đóng băng khi phần mới CHẾT hẳn. Tiền tố còn sống
@@ -494,7 +543,7 @@ impl Engine {
                 self.raw_mode = true;
                 self.frozen_prefix = Some(FrozenPrefix {
                     render: self.last_render.clone(),
-                    raw_len: raw_len_before,
+                    raw_len: self.raw.chars().count() - 1,
                 });
                 self.raw_mode_text()
             } else {
@@ -517,6 +566,9 @@ impl Engine {
                         self.raw = text.clone();
                     }
                 }
+                if !self.raw_mode && self.raw.len() >= 64 {
+                    self.long_state = Some(state);
+                }
                 text
             }
         };
@@ -537,12 +589,15 @@ impl Engine {
     }
 
     fn on_backspace(&mut self) -> Action {
+        self.long_state = None;
         if self.last_render.is_empty() {
+            self.cap_state = self.cap_gap.pop().unwrap_or(CapState::None);
             // Xóa dần ký tự ngắt; hết thì nối lại từ trước.
             if let Some(p) = self.prev.as_mut() {
                 if p.gap > 1 {
                     p.gap -= 1;
                 } else if let Some(p) = self.prev.take() {
+                    self.cap_before_word = p.cap_before_word;
                     self.raw = p.raw;
                     self.last_render = p.last_render;
                     self.raw_mode = p.raw_mode;
@@ -552,11 +607,29 @@ impl Engine {
             return Action::PassThrough;
         }
         // App sẽ tự xóa 1 ký tự hiển thị; đồng bộ lại raw cho khớp.
-        let mut target: Vec<char> = self.last_render.chars().collect();
-        target.pop();
-        let target: String = target.into_iter().collect();
+        self.last_render.pop();
+        if self.last_render.is_empty() {
+            // Even thousands of tone changes can represent a single glyph.
+            // Deleting it needs no replay. Preserve the previous word.
+            self.raw.clear();
+            self.raw_mode = false;
+            self.frozen_prefix = None;
+            self.untracked = false;
+            self.cap_state = self.cap_before_word;
+            return Action::PassThrough;
+        }
+        if self.raw_mode && self.frozen_prefix.is_none() && self.raw.len() > 64 {
+            self.raw.pop();
+            return Action::PassThrough;
+        }
+        let target = std::mem::take(&mut self.last_render);
         let state = (!self.raw_mode).then(|| self.build_state(&self.raw));
-        while !self.raw.is_empty() {
+        // Never search an unbounded number of prefixes after a storm of
+        // modifiers. Fall through to the verified canonical reconstruction.
+        for _ in 0..self.raw.len().min(128) {
+            if self.raw.is_empty() {
+                break;
+            }
             self.raw.pop();
             let rendered = if self.raw_mode {
                 self.raw_mode_text()
@@ -604,14 +677,14 @@ impl Engine {
             for keys in [seed.clone(), self.canonical_keys(&state)] {
                 let (text, restored, _) = self.render_word(&keys);
                 if !restored && text == target {
-                    self.reset();
+                    self.clear_word();
                     self.raw = keys;
                     self.last_render = target;
                     return Action::PassThrough;
                 }
             }
         }
-        self.reset();
+        self.clear_word();
         if !target.is_empty() {
             self.raw = seed;
             self.last_render = target;
@@ -627,7 +700,11 @@ impl Engine {
         let telex = self.cfg.method == TypingMethod::Telex;
         let mut keys = String::new();
         for l in &state.letters {
-            keys.push(if l.upper { l.base.to_ascii_uppercase() } else { l.base });
+            keys.push(if l.upper {
+                l.base.to_ascii_uppercase()
+            } else {
+                l.base
+            });
             if l.stroke {
                 keys.push(if telex { 'd' } else { '9' });
             }
@@ -653,14 +730,16 @@ impl Engine {
     fn build_state(&self, raw: &str) -> WordState {
         let mut state = WordState::default();
         for c in raw.chars() {
-            match self.cfg.method {
-                TypingMethod::Telex => {
-                    telex::apply_key(&mut state, c, self.cfg.flexible_marks)
-                }
-                TypingMethod::Vni => vni::apply_key(&mut state, c),
-            }
+            self.apply_key(&mut state, c);
         }
         state
+    }
+
+    fn apply_key(&self, state: &mut WordState, c: char) {
+        match self.cfg.method {
+            TypingMethod::Telex => telex::apply_key(state, c, self.cfg.flexible_marks),
+            TypingMethod::Vni => vni::apply_key(state, c),
+        }
     }
 
     /// Văn bản hiển thị khi đã khóa raw. Với khóa thông thường, nguyên văn
@@ -686,9 +765,7 @@ impl Engine {
         let mut settled_len = 0;
         for (i, &c) in chars.iter().enumerate() {
             match self.cfg.method {
-                TypingMethod::Telex => {
-                    telex::apply_key(&mut state, c, self.cfg.flexible_marks)
-                }
+                TypingMethod::Telex => telex::apply_key(&mut state, c, self.cfg.flexible_marks),
                 TypingMethod::Vni => vni::apply_key(&mut state, c),
             }
             if !spell::is_transformed(&state) {
@@ -707,7 +784,10 @@ impl Engine {
         if raw.is_empty() {
             return (String::new(), false, WordState::default());
         }
-        let state = self.build_state(raw);
+        self.render_state(raw, self.build_state(raw))
+    }
+
+    fn render_state(&self, raw: &str, state: WordState) -> (String, bool, WordState) {
         // Từ bị biến đổi nhưng không phải âm tiết chấp nhận được → trả phím gốc.
         // Thoải mái (Loose) không bao giờ khôi phục; Chặt/Thường dùng gate.
         if self.cfg.spell_mode != SpellMode::Loose
@@ -724,18 +804,20 @@ impl Engine {
 /// So hai lần render, tạo action tối thiểu. `typed` là phím vừa gõ —
 /// nếu kết quả đúng bằng "thêm phím đó vào cuối" thì cho đi qua.
 fn diff_action(last: &str, new: &str, typed: char) -> Action {
-    let last_chars: Vec<char> = last.chars().collect();
-    let new_chars: Vec<char> = new.chars().collect();
-    let mut p = 0;
-    while p < last_chars.len() && p < new_chars.len() && last_chars[p] == new_chars[p] {
-        p += 1;
-    }
-    let old: String = last_chars[p..].iter().collect();
-    let text: String = new_chars[p..].iter().collect();
-    if old.is_empty() && text.chars().count() == 1 && text.chars().next() == Some(typed) {
+    let p: usize = last
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    let (old, text) = (&last[p..], &new[p..]);
+    if old.is_empty() && text.len() == typed.len_utf8() && text.starts_with(typed) {
         return Action::PassThrough;
     }
-    Action::Replace { old, text }
+    Action::Replace {
+        old: old.to_owned(),
+        text: text.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -855,6 +937,35 @@ mod tests {
         screen
     }
 
+    #[test]
+    fn long_history_matches_full_replay_through_edits() {
+        for (method, pair) in [(TypingMethod::Telex, "sf"), (TypingMethod::Vni, "12")] {
+            for spell_mode in [SpellMode::Strict, SpellMode::Standard, SpellMode::Loose] {
+                let cfg = EngineConfig {
+                    method,
+                    spell_mode,
+                    esc_revert: true,
+                    ..Default::default()
+                };
+                let mut cached = Engine::new(cfg.clone());
+                let mut reference = Engine::new(cfg);
+                for end in ["", "n", "a", "zzz"] {
+                    let keys = format!("a{}{end}", pair.repeat(100));
+                    for k in keys.chars().map(KeyInput::Char).chain([
+                        KeyInput::Escape,
+                        KeyInput::Backspace,
+                        KeyInput::Char('b'),
+                        KeyInput::WordBreak(Some(' ')),
+                    ]) {
+                        reference.long_state = None;
+                        assert_eq!(cached.on_key(k), reference.on_key(k));
+                        assert_eq!(cached.current_word(), reference.current_word());
+                    }
+                }
+            }
+        }
+    }
+
     fn with_caps(auto_capitalize: bool, esc_revert: bool) -> Engine {
         let mut e = telex_no_spell();
         let mut cfg = e.config().clone();
@@ -862,6 +973,62 @@ mod tests {
         cfg.esc_revert = esc_revert;
         e.set_config(cfg);
         e
+    }
+
+    #[test]
+    fn reference_sentences_in_every_mode() {
+        for (method, keys) in [
+            (
+                TypingMethod::Telex,
+                "Tooi yeeu tieengs nuwowcs tooi tuwf khi mowis ra ddowif",
+            ),
+            (
+                TypingMethod::Vni,
+                "To6i ye6u tie6ng1 nu7o7c1 to6i tu72 khi mo7i1 ra d9o7i2",
+            ),
+        ] {
+            for spell_mode in [SpellMode::Strict, SpellMode::Standard, SpellMode::Loose] {
+                for modern_tone in [false, true] {
+                    let mut e = Engine::new(EngineConfig {
+                        method,
+                        spell_mode,
+                        modern_tone,
+                        ..Default::default()
+                    });
+                    assert_eq!(
+                        type_text(&mut e, keys),
+                        "Tôi yêu tiếng nước tôi từ khi mới ra đời"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn undo_sentence_boundary_and_first_letter() {
+        for (keys, expected) in [
+            ("xong. \u{8}b", "xong.b"),
+            ("a.  \u{8}b", "a. B"),
+            ("a? b\u{8}c", "a? C"),
+            ("a\n\u{8}b", "ab"),
+            ("a\nb\u{8}c", "a\nC"),
+            ("a! aa\u{8}b", "a! B"),
+            ("a. b \u{8}\u{8}c", "a. C"),
+        ] {
+            assert_eq!(type_text(&mut with_caps(true, false), keys), expected);
+            let mut vni = Engine::new(EngineConfig {
+                method: TypingMethod::Vni,
+                auto_capitalize: true,
+                ..Default::default()
+            });
+            assert_eq!(type_text(&mut vni, &keys.replace("aa", "a6")), expected);
+        }
+    }
+
+    #[test]
+    fn backspace_after_a_long_tone_history_preserves_previous_word() {
+        let keys = format!("go a{}\u{8}\u{8}x", "sf".repeat(2048));
+        assert_eq!(type_text(&mut telex_no_spell(), &keys), "gõ");
     }
 
     #[test]
@@ -953,7 +1120,10 @@ mod tests {
         let mut cfg = e.config().clone();
         cfg.macros_enabled = true;
         e.set_config(cfg);
-        e.set_macros(macros::MacroTable::new([("vn".to_string(), "Việt Nam".to_string())]));
+        e.set_macros(macros::MacroTable::new([(
+            "vn".to_string(),
+            "Việt Nam".to_string(),
+        )]));
         assert_eq!(type_text(&mut e, "vn \u{8}s"), "Việt Nams");
     }
 
@@ -994,7 +1164,11 @@ mod tests {
         let screen = type_str(&mut e, keys);
         let shown = keys.replace('\u{8}', "<");
         assert_eq!(screen, want, "{method:?} {mode:?} modern={modern} {shown}");
-        assert_eq!(e.current_word(), want, "engine mất dấu: {method:?} {mode:?} {shown}");
+        assert_eq!(
+            e.current_word(),
+            want,
+            "engine mất dấu: {method:?} {mode:?} {shown}"
+        );
     }
 
     #[test]
@@ -1018,9 +1192,21 @@ mod tests {
         // Hồi quy 9a5b8b1: "uơ" + chữ nâng thành ươ; xóa chữ đó không còn
         // tiền tố phím nào ra "thươ", engine bỏ từ → "thươcs".
         for mode in MODES {
-            assert_tracked(TypingMethod::Telex, mode, false, "thuowng\u{8}\u{8}cs", "thước");
+            assert_tracked(
+                TypingMethod::Telex,
+                mode,
+                false,
+                "thuowng\u{8}\u{8}cs",
+                "thước",
+            );
             assert_tracked(TypingMethod::Telex, mode, false, "thuowc\u{8}cs", "thước");
-            assert_tracked(TypingMethod::Vni, mode, false, "thuo7ng\u{8}\u{8}c1", "thước");
+            assert_tracked(
+                TypingMethod::Vni,
+                mode,
+                false,
+                "thuo7ng\u{8}\u{8}c1",
+                "thước",
+            );
             assert_tracked(TypingMethod::Telex, mode, false, "huowu\u{8}", "hươ");
             assert_tracked(TypingMethod::Telex, mode, false, "huowu\u{8}u", "hươu");
         }
@@ -1032,7 +1218,10 @@ mod tests {
         // không dựng lại được. Engine không đoán: để nguyên từ, không gõ tắt
         // / che từ trên nửa từ đó.
         for mode in MODES {
-            for (method, keys) in [(TypingMethod::Telex, "toans\u{8}"), (TypingMethod::Vni, "toan1\u{8}")] {
+            for (method, keys) in [
+                (TypingMethod::Telex, "toans\u{8}"),
+                (TypingMethod::Vni, "toan1\u{8}"),
+            ] {
                 let mut e = Engine::new(EngineConfig {
                     method,
                     spell_mode: mode,
@@ -1043,16 +1232,28 @@ mod tests {
                     auto_capitalize: false,
                     esc_revert: false,
                 });
-                e.set_macros(macros::MacroTable::new([("vn".to_string(), "Việt Nam".to_string())]));
+                e.set_macros(macros::MacroTable::new([(
+                    "vn".to_string(),
+                    "Việt Nam".to_string(),
+                )]));
                 assert_eq!(type_str(&mut e, &format!("{keys}vn")), "toávn");
-                assert_eq!(e.on_key(KeyInput::WordBreak(Some(' '))), Action::PassThrough);
+                assert_eq!(
+                    e.on_key(KeyInput::WordBreak(Some(' '))),
+                    Action::PassThrough
+                );
                 assert_eq!(type_str(&mut e, &format!("{keys}vcl")), "toávcl");
-                assert_eq!(e.on_key(KeyInput::WordBreak(Some(' '))), Action::PassThrough);
+                assert_eq!(
+                    e.on_key(KeyInput::WordBreak(Some(' '))),
+                    Action::PassThrough
+                );
                 // Từ sau dấu cách được theo dõi lại bình thường.
                 assert_eq!(type_str(&mut e, "vn"), "vn");
                 assert_eq!(
                     e.on_key(KeyInput::WordBreak(Some(' '))),
-                    Action::Replace { old: "vn".into(), text: "Việt Nam ".into() }
+                    Action::Replace {
+                        old: "vn".into(),
+                        text: "Việt Nam ".into()
+                    }
                 );
             }
             let mut e = engine_with(TypingMethod::Telex, mode, false);
@@ -1065,9 +1266,27 @@ mod tests {
         // Không được tệ hơn reset() cũ: xóa hết rồi gõ lại, hoặc xóa tới phần
         // dựng lại được, thì engine theo dõi lại từ.
         for mode in MODES {
-            assert_tracked(TypingMethod::Telex, mode, false, "toans\u{8}\u{8}\u{8}\u{8}vieetj", "việt");
-            assert_tracked(TypingMethod::Telex, mode, false, "hoanf\u{8}\u{8}anf", "hoàn");
-            assert_tracked(TypingMethod::Telex, mode, false, "toans\u{8}n\u{8}\u{8}ans", "toán");
+            assert_tracked(
+                TypingMethod::Telex,
+                mode,
+                false,
+                "toans\u{8}\u{8}\u{8}\u{8}vieetj",
+                "việt",
+            );
+            assert_tracked(
+                TypingMethod::Telex,
+                mode,
+                false,
+                "hoanf\u{8}\u{8}anf",
+                "hoàn",
+            );
+            assert_tracked(
+                TypingMethod::Telex,
+                mode,
+                false,
+                "toans\u{8}n\u{8}\u{8}ans",
+                "toán",
+            );
             assert_tracked(TypingMethod::Vni, mode, false, "hoan2\u{8}\u{8}an2", "hoàn");
         }
     }
@@ -1213,7 +1432,11 @@ mod tests {
             }
             assert_eq!(type_str(&mut engine_mode(mode), "ddd"), "dd", "{mode:?}");
             assert_eq!(type_str(&mut engine_mode(mode), "aaa"), "aa", "{mode:?}");
-            assert_eq!(type_str(&mut engine_mode(mode), "dataa"), "data", "{mode:?}");
+            assert_eq!(
+                type_str(&mut engine_mode(mode), "dataa"),
+                "data",
+                "{mode:?}"
+            );
         }
     }
 

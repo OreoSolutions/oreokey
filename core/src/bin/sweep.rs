@@ -41,6 +41,7 @@ enum MethodSel {
 struct Args {
     dict_path: String,
     out_path: String,
+    manifest: Option<String>,
     method: MethodSel,
     modern: bool,
     limit: Option<usize>,
@@ -51,6 +52,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut positional: Vec<String> = Vec::new();
+    let mut manifest = None;
     let mut out_path: Option<String> = None;
     let mut method = MethodSel::Both;
     let mut modern = false;
@@ -61,6 +63,7 @@ fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--manifest" => manifest = Some(it.next().ok_or("--manifest cần một đường dẫn")?),
             "--out" => {
                 out_path = Some(it.next().ok_or("--out cần một đường dẫn")?);
             }
@@ -102,7 +105,16 @@ fn parse_args() -> Result<Args, String> {
         .ok_or("thiếu đường dẫn <syllables.txt>")?;
     let out_path = out_path.ok_or("thiếu --out <failures.jsonl>")?;
 
-    Ok(Args { dict_path, out_path, method, modern, limit, mode, backspace })
+    Ok(Args {
+        manifest,
+        dict_path,
+        out_path,
+        method,
+        modern,
+        limit,
+        mode,
+        backspace,
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -161,12 +173,21 @@ fn tone_from_index(k: usize) -> Tone {
 
 /// Giải mã một ký tự Unicode (dạng precomposed/NFC) thành
 /// (base ascii, upper, circ, horn, breve, stroke, thanh).
-fn decompose_char(c: char) -> Option<(char, bool, bool, bool, bool, bool, Option<Tone>)> {
+type Decomposed = (char, bool, bool, bool, bool, bool, Option<Tone>);
+fn decompose_char(c: char) -> Option<Decomposed> {
     if c == 'đ' || c == 'Đ' {
         return Some(('d', c.is_uppercase(), false, false, false, true, None));
     }
     if c.is_ascii_alphabetic() {
-        return Some((c.to_ascii_lowercase(), c.is_ascii_uppercase(), false, false, false, false, None));
+        return Some((
+            c.to_ascii_lowercase(),
+            c.is_ascii_uppercase(),
+            false,
+            false,
+            false,
+            false,
+            None,
+        ));
     }
     let upper = c.is_uppercase();
     let lower = c.to_lowercase().next()?;
@@ -187,7 +208,14 @@ fn decompose_char(c: char) -> Option<(char, bool, bool, bool, bool, bool, Option
 fn is_combining_mark(c: char) -> bool {
     matches!(
         c,
-        '\u{0300}' | '\u{0301}' | '\u{0303}' | '\u{0309}' | '\u{0323}' | '\u{0302}' | '\u{0306}' | '\u{031B}'
+        '\u{0300}'
+            | '\u{0301}'
+            | '\u{0303}'
+            | '\u{0309}'
+            | '\u{0323}'
+            | '\u{0302}'
+            | '\u{0306}'
+            | '\u{031B}'
     )
 }
 
@@ -235,7 +263,15 @@ fn decompose(word: &str) -> Option<(Vec<Letter>, Option<Tone>)> {
         if let Some(t) = ctone {
             tone = Some(t);
         }
-        letters.push(Letter { base, upper, circ, horn, breve, stroke, w_origin: false });
+        letters.push(Letter {
+            base,
+            upper,
+            circ,
+            horn,
+            breve,
+            stroke,
+            w_origin: false,
+        });
     }
     if !letters.iter().any(|l| l.is_vowel()) {
         return None;
@@ -330,7 +366,10 @@ fn build_generation_plans(
 
     // Phát hiện cặp ươ liền kề (u-horn, o-horn).
     let pair_idx = (0..n.saturating_sub(1)).find(|&i| {
-        letters[i].base == 'u' && letters[i].horn && letters[i + 1].base == 'o' && letters[i + 1].horn
+        letters[i].base == 'u'
+            && letters[i].horn
+            && letters[i + 1].base == 'o'
+            && letters[i + 1].horn
     });
 
     // (index chữ, có phải cặp không) — khi có thể gõ bằng w đứng một mình.
@@ -343,7 +382,10 @@ fn build_generation_plans(
             alts.push(vec![(g, key, "w_pair_single")]);
         }
         for g2 in (i + 2)..=n {
-            alts.push(vec![(i + 1, key, "w_pair_split"), (g2, key, "w_pair_split")]);
+            alts.push(vec![
+                (i + 1, key, "w_pair_split"),
+                (g2, key, "w_pair_split"),
+            ]);
         }
         axes.push(AxisChoice { alts });
 
@@ -358,11 +400,14 @@ fn build_generation_plans(
             let l = letters[i];
             if l.horn && matches!(l.base, 'u' | 'o') {
                 let key = horn_key(method);
-                let alts = ((i + 1)..=n).map(|g| vec![(g, key, "horn_single")]).collect();
+                let alts = ((i + 1)..=n)
+                    .map(|g| vec![(g, key, "horn_single")])
+                    .collect();
                 axes.push(AxisChoice { alts });
 
                 if method == TypingMethod::Telex && l.base == 'u' {
-                    let prev_ok = i == 0 || (!letters[i - 1].is_vowel() && letters[i - 1].base != 'q');
+                    let prev_ok =
+                        i == 0 || (!letters[i - 1].is_vowel() && letters[i - 1].base != 'q');
                     if prev_ok {
                         worigin_plan = Some(i);
                     }
@@ -370,17 +415,19 @@ fn build_generation_plans(
             }
             if l.breve && l.base == 'a' {
                 let key = breve_key(method);
-                let alts = ((i + 1)..=n).map(|g| vec![(g, key, "breve_single")]).collect();
+                let alts = ((i + 1)..=n)
+                    .map(|g| vec![(g, key, "breve_single")])
+                    .collect();
                 axes.push(AxisChoice { alts });
             }
         }
     }
 
     // Axis: mũ (â/ê/ô) — độc lập với móc/trăng.
-    for i in 0..n {
-        if letters[i].circ {
+    for (i, letter) in letters.iter().enumerate() {
+        if letter.circ {
             let key = match method {
-                TypingMethod::Telex => letters[i].base,
+                TypingMethod::Telex => letter.base,
                 TypingMethod::Vni => '6',
             };
             let alts = ((i + 1)..=n)
@@ -422,8 +469,14 @@ fn build_generation_plans(
     if method == TypingMethod::Telex {
         for i in 0..n.saturating_sub(1) {
             let (l1, l2) = (letters[i], letters[i + 1]);
-            if l1.base == l2.base && matches!(l1.base, 'a' | 'e' | 'o') && !l1.has_mark() && !l2.has_mark() {
-                let alts = ((i + 2)..=n).map(|g| vec![(g, l1.base, "oo_literal")]).collect();
+            if l1.base == l2.base
+                && matches!(l1.base, 'a' | 'e' | 'o')
+                && !l1.has_mark()
+                && !l2.has_mark()
+            {
+                let alts = ((i + 2)..=n)
+                    .map(|g| vec![(g, l1.base, "oo_literal")])
+                    .collect();
                 axes.push(AxisChoice { alts });
             }
         }
@@ -508,16 +561,13 @@ fn expand_permutations(events: &[Event]) -> Vec<Vec<Event>> {
 fn materialize(base_tokens: &[Option<char>], events: &[Event]) -> String {
     let mut s = String::new();
     let mut ei = 0;
-    let n = base_tokens.len();
-    for g in 0..=n {
+    for (g, token) in base_tokens.iter().copied().chain([None]).enumerate() {
         while ei < events.len() && events[ei].0 == g {
             s.push(events[ei].1);
             ei += 1;
         }
-        if g < n {
-            if let Some(c) = base_tokens[g] {
-                s.push(c);
-            }
+        if let Some(c) = token {
+            s.push(c);
         }
     }
     s
@@ -603,6 +653,8 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+// Mirrors the fixed JSONL schema used by the release fixtures.
+#[allow(clippy::too_many_arguments)]
 fn write_failure(
     w: &mut impl Write,
     word: &str,
@@ -639,7 +691,11 @@ fn write_failure(
 /// verify sẽ từ chối).
 fn simulate(engine: &mut Engine, screen: &mut String, keys: &str) -> bool {
     for c in keys.chars() {
-        let key = if c == '<' { KeyInput::Backspace } else { KeyInput::Char(c) };
+        let key = if c == '<' {
+            KeyInput::Backspace
+        } else {
+            KeyInput::Char(c)
+        };
         match engine.on_key(key) {
             Action::PassThrough if c == '<' => {
                 screen.pop();
@@ -694,10 +750,19 @@ fn backspace_run(
 fn run() -> Result<(), String> {
     let args = parse_args()?;
 
-    let file = File::open(&args.dict_path).map_err(|e| format!("mở {} lỗi: {e}", args.dict_path))?;
+    let file =
+        File::open(&args.dict_path).map_err(|e| format!("mở {} lỗi: {e}", args.dict_path))?;
     let reader = BufReader::new(file);
-    let out_file = File::create(&args.out_path).map_err(|e| format!("tạo {} lỗi: {e}", args.out_path))?;
+    let out_file =
+        File::create_new(&args.out_path).map_err(|e| format!("tạo {} lỗi: {e}", args.out_path))?;
     let mut out = BufWriter::new(out_file);
+    let mut manifest = args
+        .manifest
+        .as_ref()
+        .map(File::create_new)
+        .transpose()
+        .map_err(|e| format!("manifest: {e}"))?
+        .map(BufWriter::new);
 
     let methods: Vec<TypingMethod> = match args.method {
         MethodSel::Telex => vec![TypingMethod::Telex],
@@ -746,7 +811,7 @@ fn run() -> Result<(), String> {
                 }
             }
             attempted += 1;
-            if attempted % 1000 == 0 {
+            if attempted.is_multiple_of(1000) {
                 eprintln!("[sweep] progress: {attempted} âm tiết đã xử lý...");
             }
 
@@ -756,15 +821,21 @@ fn run() -> Result<(), String> {
             // Sanity: dictionary ở kiểu cũ — decompose phải tái tạo đúng
             // nguyên văn khi render lại kiểu cũ. Nếu lệch, bỏ qua (dữ
             // liệu không phải âm tiết tiếng Việt chuẩn, vd số/tiếng Anh).
-            let old_state = WordState { letters: letters.clone(), tone, dead: Vec::new() };
+            let old_state = WordState {
+                letters: letters.clone(),
+                tone,
+                dead: Vec::new(),
+            };
             let reconstructed_old = syllable::render_letters(&old_state, false);
             if reconstructed_old != token {
-                eprintln!("[sweep] bỏ qua token không tái tạo được: {token:?} -> {reconstructed_old:?}");
+                eprintln!(
+                    "[sweep] bỏ qua token không tái tạo được: {token:?} -> {reconstructed_old:?}"
+                );
                 continue;
             }
             let expected = syllable::render_letters(&old_state, args.modern);
 
-            words_tested += 1;
+            let before = total_variants;
 
             for (method, engine) in engines.iter_mut() {
                 let method_name = match method {
@@ -782,16 +853,21 @@ fn run() -> Result<(), String> {
                 total_variants += variants.len();
 
                 for (keys, axes) in &variants {
+                    if let Some(file) = manifest.as_mut() {
+                        writeln!(file, "{token}\t{expected}\t{method_name}\t{keys}")
+                            .map_err(|e| e.to_string())?;
+                    }
                     engine.reset();
                     let (typed, got, why) = if args.backspace == 0 {
-                        for c in keys.chars() {
-                            engine.on_key(KeyInput::Char(c));
+                        let mut got = String::new();
+                        if !simulate(engine, &mut got, keys) {
+                            return Err(format!("Đuôi thay thế không khớp khi gõ {keys}"));
                         }
-                        let got = engine.current_word().to_string();
-                        let fail = got != expected;
+                        let fail = got != expected || engine.current_word() != got;
                         (keys.clone(), got, fail.then_some("screen"))
                     } else {
-                        let Some(run) = backspace_run(engine, keys, &expected, args.backspace) else {
+                        let Some(run) = backspace_run(engine, keys, &expected, args.backspace)
+                        else {
                             bs_skipped += 1;
                             continue;
                         };
@@ -804,15 +880,32 @@ fn run() -> Result<(), String> {
                         }
                         // Mặc định giữ nguyên định dạng cũ để so tập lỗi với mốc.
                         let why = (args.backspace > 0).then_some(why);
-                        write_failure(&mut out, token, &expected, method_name, style, &typed, &got, axes, why)
-                            .map_err(|e| e.to_string())?;
+                        write_failure(
+                            &mut out,
+                            token,
+                            &expected,
+                            method_name,
+                            style,
+                            &typed,
+                            &got,
+                            axes,
+                            why,
+                        )
+                        .map_err(|e| e.to_string())?;
                     }
                 }
             }
+            words_tested += usize::from(total_variants > before);
         }
+    }
+    if let Some(mut file) = manifest {
+        file.flush().map_err(|e| e.to_string())?;
     }
 
     out.flush().map_err(|e| e.to_string())?;
+    if total_variants == bs_skipped {
+        return Err("Không có biến thể nào được kiểm thử".into());
+    }
 
     if cap_hits > 0 {
         eprintln!("[sweep] tổng số lần chạm cap: {cap_hits}");
@@ -842,7 +935,7 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("lỗi: {e}");
             eprintln!(
-                "cách dùng: sweep <syllables.txt> --out <failures.jsonl> [--method telex|vni|both] [--modern] [--limit N] [--mode strict|standard|loose] [--backspace N]"
+                "cách dùng: sweep <syllables.txt> --out <failures.jsonl> [--manifest <cases.tsv>] [--method telex|vni|both] [--modern] [--limit N] [--mode strict|standard|loose] [--backspace N]"
             );
             ExitCode::FAILURE
         }

@@ -158,7 +158,10 @@ mod tests {
             assert!(r.browser_fix, "{bundle} vẫn cần xử lý autocomplete");
         }
         // Safari (WebKit) áp lệnh AX đồng bộ → giữ AX, không nháy.
-        assert_eq!(p.resolve("com.apple.Safari", &none, None).mode, FixMode::Auto);
+        assert_eq!(
+            p.resolve("com.apple.Safari", &none, None).mode,
+            FixMode::Auto
+        );
 
         let excel = p.resolve("com.microsoft.Excel", &none, None);
         assert_eq!(excel.mode, FixMode::InjectSlow);

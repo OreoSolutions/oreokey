@@ -26,18 +26,22 @@ Cài nhanh: `brew install --cask oreosolutions/tap/oreokey` hoặc tải DMG ở
 
 ## Chống dính/nháy chữ
 
-Sửa chữ theo 4 tầng, tốt nhất trước:
+OreoKey chỉ sửa phần đuôi thay đổi và chọn cách gửi theo từng ứng dụng.
 
-1. **Accessibility API** — thay thẳng đoạn text quanh con trỏ trong một
-   thao tác nguyên tử (TextEdit, Notes, Safari...): không backspace nào
-   được gửi → không thể nháy/dính.
-2. **Diff tối thiểu** — khi phải bơm phím, chỉ xóa phần đuôi thực sự đổi
-   (`vieet`→`viêt` = 2 backspace + `êt`, không phải xóa cả từ).
-3. **Gộp event** — chuỗi thay thế gửi trong ít event nhất, thứ tự chặt.
-4. **Bảng quirk theo app** — `data/app-profiles.json` (đóng gói kèm app):
-   Chrome/Safari có fix autocomplete thanh địa chỉ, Excel bơm chậm,
-   VS Code/JetBrains/Electron bơm nhanh không AX. Người dùng override
-   từng app trong Cài đặt → Ứng dụng mà không cần chờ bản mới.
+1. **Accessibility (AX)** kiểm tra văn bản trước con trỏ, đặt vùng chọn rồi
+   ghi chữ mới. Nếu ứng dụng báo sai đuôi hoặc vùng chọn không xác định là
+   gợi ý, OreoKey dừng sửa và để ứng dụng xử lý phím gốc.
+2. **Bơm phím** chuẩn bị đủ các cặp nhấn và nhả trước khi xóa. Khi kết quả ghi
+   chưa rõ, bộ gõ hủy trạng thái từ để tránh gửi bù hai lần.
+3. **Hồ sơ ứng dụng** trong `data/app-profiles.json` điều chỉnh cách gửi.
+   Chrome và các IDE dùng chế độ nhanh, Excel mặc định có khoảng chờ giữa
+   các cặp phím. Với đoạn gõ tắt dài, chế độ chậm mặc định có thể thử AX
+   trước. Có thể chỉnh riêng trong Cài đặt → Ứng dụng.
+
+Đặt `OREOKEY_DEBUG=1` khi cần chẩn đoán. File `debug.log` trong thư mục
+cấu hình chỉ chứa trạng thái và thời gian xử lý, giới hạn 1 MiB. Cấu hình
+hỏng được sao lưu thành `settings.json.bad` hoặc bản có số thứ tự. Nếu
+không giữ được bản gốc, OreoKey chặn lưu đến lần khởi động lại.
 
 ## Nếu bị nháy hoặc dính chữ
 

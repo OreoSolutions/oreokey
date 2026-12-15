@@ -6,6 +6,18 @@ Mọi thay đổi đáng chú ý của OreoKey ghi ở đây. Theo định dạn
 
 ## [Chưa phát hành]
 
+### Đã sửa
+
+- Hạn chế xóa nhầm chữ khi đổi ô nhập hoặc đang chọn văn bản. Ngừng gửi nếu một lần sửa có thể đã thực hiện dở.
+- Đồng bộ cách bật tắt bằng menu và phím tắt khi nhớ trạng thái theo ứng dụng. Giữ bộ gõ hệ thống khi khởi động.
+- Khôi phục đúng viết hoa đầu câu sau Backspace. Giữ nội dung gõ tắt cũ nếu lưu thay thế thất bại.
+- Chuyển mã đúng dấu tổ hợp tiếng Việt và giữ phần văn bản sau ký tự NUL.
+
+### Đã đổi
+
+- Giảm thời gian xử lý Telex, VNI, chuỗi gõ dài và xóa liên tục. Chuyển việc ghi trạng thái phím tắt sang luồng nền.
+- Khôi phục từng mục cấu hình còn đọc được, giữ riêng các bản sao lưu và giới hạn dung lượng nhật ký chẩn đoán.
+
 ## [0.10.1] - 2026-10-16
 
 ### Đã sửa

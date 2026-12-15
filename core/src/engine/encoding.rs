@@ -55,7 +55,13 @@ pub enum Encoding {
 
 pub fn convert(text: &str, from: Encoding, to: Encoding) -> String {
     let unicode = match from {
-        Encoding::Unicode => text.to_string(),
+        Encoding::Unicode => {
+            return match to {
+                Encoding::Unicode => text.to_owned(),
+                Encoding::VniWindows => unicode_to_vni(text),
+                Encoding::Tcvn3 => unicode_to_tcvn3(text),
+            }
+        }
         Encoding::VniWindows => vni_to_unicode(text),
         Encoding::Tcvn3 => tcvn3_to_unicode(text),
     };
@@ -180,22 +186,15 @@ fn vni_to_unicode(s: &str) -> String {
         (single, pair)
     });
 
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(chars.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if i + 1 < chars.len() {
-            if let Some(&uni) = pair.get(&(chars[i], chars[i + 1])) {
-                out.push(uni);
-                i += 2;
-                continue;
-            }
+    let mut chars = s.chars().peekable();
+    let mut out = String::with_capacity(s.len());
+    while let Some(c) = chars.next() {
+        if let Some(&uni) = chars.peek().and_then(|&next| pair.get(&(c, next))) {
+            out.push(uni);
+            chars.next();
+        } else {
+            out.push(*single.get(&c).unwrap_or(&c));
         }
-        match single.get(&chars[i]) {
-            Some(&uni) => out.push(uni),
-            None => out.push(chars[i]),
-        }
-        i += 1;
     }
     out
 }
@@ -264,13 +263,31 @@ mod tests {
     /// thuộc khi mở văn bản VNI cũ sai encoding.
     #[test]
     fn vni_known_samples() {
-        assert_eq!(convert("Việt", Encoding::Unicode, Encoding::VniWindows), "Vieät");
-        assert_eq!(convert("Nguyễn", Encoding::Unicode, Encoding::VniWindows), "Nguyeãn");
-        assert_eq!(convert("trường", Encoding::Unicode, Encoding::VniWindows), "tröôøng");
-        assert_eq!(convert("đồng", Encoding::Unicode, Encoding::VniWindows), "ñoàng");
+        assert_eq!(
+            convert("Việt", Encoding::Unicode, Encoding::VniWindows),
+            "Vieät"
+        );
+        assert_eq!(
+            convert("Nguyễn", Encoding::Unicode, Encoding::VniWindows),
+            "Nguyeãn"
+        );
+        assert_eq!(
+            convert("trường", Encoding::Unicode, Encoding::VniWindows),
+            "tröôøng"
+        );
+        assert_eq!(
+            convert("đồng", Encoding::Unicode, Encoding::VniWindows),
+            "ñoàng"
+        );
         // Mẫu quen thuộc khác, độc lập với đề bài, đối chiếu cùng nguồn.
-        assert_eq!(convert("Ngày", Encoding::Unicode, Encoding::VniWindows), "Ngaøy");
-        assert_eq!(convert("Thứ Năm", Encoding::Unicode, Encoding::VniWindows), "Thöù Naêm");
+        assert_eq!(
+            convert("Ngày", Encoding::Unicode, Encoding::VniWindows),
+            "Ngaøy"
+        );
+        assert_eq!(
+            convert("Thứ Năm", Encoding::Unicode, Encoding::VniWindows),
+            "Thöù Naêm"
+        );
     }
 
     #[test]

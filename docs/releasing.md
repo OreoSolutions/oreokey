@@ -1,37 +1,39 @@
 # Quy trình phát hành
 
-Phát hành chạy **tại máy dev** bằng `scripts/release.sh` — khóa ký không rời
-máy. Tài liệu này là checklist quanh script đó: phần script không tự kiểm
-(chất lượng engine) và phần cần làm tay sau khi nó chạy xong.
+Chạy `scripts/release.sh` tại máy dev. Script tự kiểm tra trước khi đổi
+phiên bản. Vẫn cần kiểm tra gõ thực tế theo [checklist](testing-checklist.md).
 
 ## 1. Trước khi phát hành
 
+Chạy độc lập bằng `./scripts/check-typing.sh`. Lệnh chạy test Rust, test
+Swift trên macOS và đối chiếu 18 tổ hợp gồm ba mức chính tả, hai kiểu đặt
+dấu và 0–2 lần Backspace. Mỗi tổ hợp gồm cả Telex và VNI.
+
+- Script tải [Viet74K](https://github.com/duyet/vietnamese-wordlist) vào
+  thư mục tạm và kiểm tra SHA-256. Để dùng bản có sẵn, đặt
+  `OREOKEY_VIET74K=/đường/dẫn/Viet74K.txt`. Dữ liệu chỉ dùng để kiểm thử.
+- `scripts/prepare-syllables.py` tạo 9.061 mục. 8.844 mục dựng lại được,
+  8.803 có ít nhất một cách gõ. 81.089 biến thể được sinh mỗi tổ hợp.
+- `scripts/check-sweep.py` so SHA-256 danh sách đầu vào với mốc 0.10.1 và so
+  số ca bỏ qua, số lỗi, SHA-256 toàn bộ JSONL với
+  `core/tests/fixtures/sweep-v0.10.1.txt`. Thay đổi dù chỉ sửa được một
+  lỗi cũng cần xem lại tập khác biệt rồi mới cập nhật mốc.
+- Mốc gõ thẳng mức Thường có 1.800 sai khác. Các câu mẫu có kết quả
+  định sẵn trong unit test độc lập với bộ sinh biến thể.
+
+Để kiểm tra chi tiết một tổ hợp, chạy các lệnh sau. Dùng thư mục mới
+vì `sweep` từ chối ghi đè và trả lỗi nếu không có ca nào thực sự chạy.
+
 ```bash
-# Cây làm việc sạch, đang ở main, đã pull
-git status --porcelain && git pull --ff-only
-
-# Toàn bộ unit test core
-cargo test -p oreokey-core --lib
-
-# Gate sweep toàn từ điển — bắt hồi quy engine mà unit test không phủ.
-# Từ điển: 8.581 âm tiết trích từ Viet74K (xem docs/dict-sweep-report.md).
-# Mốc chấp nhận: 1.659 lỗi (từ 0.7.9; 0.7.5 là 1.662) với từ điển 8.581 âm tiết; từ điển đầy đủ
-# (9.061 âm tiết, có chữ ư, đủ người/được/thương) là 1.800 lỗi. Phải trích
-# từ điển với bảng chữ cái gồm ư — bản cũ lọc mất ư nên không quét các từ đó.
-# Lệch lên = hồi quy, dừng lại.
-cargo build --release --bin sweep
-./target/release/sweep <syllables.txt> --method both --out /tmp/sweep.jsonl
-./target/release/sweep <syllables.txt> --method both --modern --out /tmp/sweep-modern.jsonl
+work=$(mktemp -d)
+python3 scripts/prepare-syllables.py "$OREOKEY_VIET74K" > "$work/words.txt"
+cargo build --release --locked --bin sweep
+target/release/sweep "$work/words.txt" --mode standard --method both \
+    --manifest "$work/cases.tsv" --out "$work/failures.jsonl"
 ```
 
-Sweep phải so **tập lỗi**, không chỉ đếm: hai bản có thể cùng số lỗi mà lỗi
-khác nhau. Sort hai file rồi `comm -13 cũ mới` để lấy lỗi *mới* — mọi dòng
-trong đó phải được truy nguyên (từ điển noise / từ mượn / từ đa âm tiết là
-lành tính; từ phổ thông là hồi quy).
-
-Cờ chẩn đoán (ngoài gate — mốc trên chỉ áp cho lệnh mặc định: mức Thường,
-không Backspace): `--mode strict|standard|loose` đổi mức chính tả;
-`--backspace N` gõ xong, xóa N ký tự rồi gõ lại chúng (chỉ biến thể gõ thẳng
+So hai bản bằng `comm -13` sau khi sắp xếp các dòng JSONL của từng bản.
+Thêm `--modern` để thử đặt dấu kiểu mới. `--backspace N` gõ xong, xóa N ký tự rồi gõ lại chúng (chỉ biến thể gõ thẳng
 đã đúng và có N ký tự cuối là chữ ASCII trơn; số bị bỏ qua ở
 `backspace_skipped`). Mỗi lỗi kèm `why`: `untracked` (engine mất dấu từ sau
 khi xóa — gõ tắt, phím dấu sau đó sẽ sai), `screen` (gõ lại ra sai chữ),
@@ -63,7 +65,7 @@ cert cùng tên (vd cert cũ chưa hết hạn + cert mới), tên gây lỗi
 Script tự làm theo thứ tự, dừng ngay nếu lỗi:
 
 1. Kiểm tra tiền đề: nhánh `main`, cây sạch, `HEAD == origin/main` (sau
-   `git fetch`), tag chưa tồn tại, `gh` đã đăng nhập, có `CODESIGN_ID`.
+   `git fetch`), tag chưa tồn tại, `gh` đã đăng nhập, có `CODESIGN_ID`. Chạy `scripts/check-typing.sh`.
 2. Bump version: `CFBundleShortVersionString` + tăng `CFBundleVersion` trong
    `app/Info.plist`, `version` trong `core/Cargo.toml` (Cargo.lock theo).
 3. Cuốn changelog (`scripts/roll-changelog.py`) → release notes.
@@ -83,7 +85,7 @@ Script tự làm theo thứ tự, dừng ngay nếu lỗi:
 
 ### Khôi phục khi script chết giữa chừng
 
-Script in sẵn gợi ý khôi phục khi lỗi. Hai trường hợp:
+Kiểm tra trạng thái trên remote trước khi khôi phục.
 
 - **Chết trước khi tag** (bước 1-6: cây không sạch, build/notarize/ký lỗi,
   changelog trống...): chưa có gì lên remote, nhưng Info.plist, Cargo.toml,
@@ -91,12 +93,15 @@ Script in sẵn gợi ý khôi phục khi lỗi. Hai trường hợp:
   `git checkout -- app/Info.plist core/Cargo.toml Cargo.lock CHANGELOG.md appcast.xml`
   (cây không sạch thì script dừng ngay từ đầu, chưa sửa gì), sửa nguyên nhân
   rồi chạy lại.
-- **Chết sau khi tag** (bước 7 trở đi): nếu GitHub Release đã tạo, xóa cả
+- **Chết sau khi tag và trước khi đẩy main** (bước 7–9): nếu GitHub Release đã tạo, xóa cả
   release lẫn tag remote bằng `gh release delete vX.Y.Z --cleanup-tag --yes`;
   nếu chưa có release thì `git push origin :refs/tags/vX.Y.Z`. Sau đó
   `git tag -d vX.Y.Z && git reset --hard origin/main`, sửa nguyên nhân rồi
   chạy lại. `roll-changelog.py` idempotent nên chạy lại không tạo mục
   changelog trùng.
+
+- **Đã đẩy main**. Giữ nguyên tag và GitHub Release. Nếu đồng bộ website
+  hoặc Homebrew bị lỗi, chỉ chạy lại phần đồng bộ còn thiếu.
 
 ## 3. Sau khi phát hành
 

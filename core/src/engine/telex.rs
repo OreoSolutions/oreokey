@@ -43,11 +43,7 @@ pub fn apply_key(state: &mut WordState, c: char, flexible_marks: bool) {
             // cùng loại (nanag → nâng, viete → viêt).
             if flexible_marks {
                 let vidx = vowel_indices(&state.letters);
-                if let Some(&i) = vidx
-                    .iter()
-                    .rev()
-                    .find(|&&i| state.letters[i].base == lower)
-                {
+                if let Some(&i) = vidx.iter().rev().find(|&&i| state.letters[i].base == lower) {
                     if state.letters[i].circ {
                         // Hủy muộn, đối xứng với hủy liền kề.
                         state.letters[i].circ = false;
@@ -205,7 +201,10 @@ pub fn apply_key(state: &mut WordState, c: char, flexible_marks: bool) {
             // d đầu từ (did → đi), song song mũ muộn. Chỉ áp khi ra âm tiết TV
             // hợp lệ để không biến từ tiếng Anh (dryad giữ nguyên).
             if flexible_marks
-                && state.letters.first().is_some_and(|l| l.base == 'd' && !l.stroke)
+                && state
+                    .letters
+                    .first()
+                    .is_some_and(|l| l.base == 'd' && !l.stroke)
             {
                 state.letters[0].stroke = true;
                 if spell::is_acceptable(state, false) {
@@ -371,7 +370,7 @@ mod tests {
         assert_eq!(t("lanww"), "lanw");
         assert_eq!(t("tuwnw"), "tunw");
         assert_eq!(t("lowfnw"), "lònw"); // thanh giữ nguyên, chỉ gỡ móc
-        // Không hồi quy: ưo + w vẫn móc chữ o, không hủy ư.
+                                         // Không hồi quy: ưo + w vẫn móc chữ o, không hủy ư.
         assert_eq!(t("uwowng"), "ương");
         assert_eq_engine("lonww", "lonw");
         assert_eq_engine("lanww", "lanw");
@@ -398,12 +397,18 @@ mod tests {
         e.on_key(KeyInput::Char('d'));
         assert_eq!(
             e.on_key(KeyInput::Char('d')),
-            Action::Replace { old: "d".into(), text: "đ".into() }
+            Action::Replace {
+                old: "d".into(),
+                text: "đ".into()
+            }
         );
         e.on_key(KeyInput::Char('o'));
         assert_eq!(
             e.on_key(KeyInput::Char('s')),
-            Action::Replace { old: "o".into(), text: "ó".into() }
+            Action::Replace {
+                old: "o".into(),
+                text: "ó".into()
+            }
         );
         assert_eq!(e.current_word(), "đó");
     }
@@ -506,9 +511,9 @@ mod tests {
         });
         assert_eq!(type_str(&mut e, "nanag"), "nanag");
         e.reset(); // hai từ riêng biệt — ngắt từ (như gõ dấu cách thật).
-        // Không reset thì raw gộp "nanagnaang" (nguyên âm không liền) → loose
-        // khôi phục raw, đúng hành vi; test cũ chỉ đúng nhờ đặt-dấu-mù.
-        // Dạng liền kề cổ điển vẫn hoạt động.
+                   // Không reset thì raw gộp "nanagnaang" (nguyên âm không liền) → loose
+                   // khôi phục raw, đúng hành vi; test cũ chỉ đúng nhờ đặt-dấu-mù.
+                   // Dạng liền kề cổ điển vẫn hoạt động.
         assert_eq!(type_str(&mut e, "naang"), "nâng");
     }
 
@@ -552,7 +557,7 @@ mod tests {
         // thành "hưaw". Không áp được vào đâu thì phải hủy móc đang có.
         assert_eq!(t_spell("huwaw"), "huaw");
         assert_eq!(t_spell("huwaww"), "huaww"); // sau hủy, w là chữ thường
-        // Chiều áp dụng vẫn giữ: ưo + w → ươ.
+                                                // Chiều áp dụng vẫn giữ: ưo + w → ươ.
         assert_eq!(t_spell("uwowng"), "ương");
         assert_eq!(t_spell("huwow"), "hươ");
     }
@@ -571,4 +576,3 @@ mod tests {
         assert_eq!(t("ang"), "ang");
     }
 }
-
