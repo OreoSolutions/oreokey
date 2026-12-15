@@ -6,6 +6,8 @@ Mọi thay đổi đáng chú ý của OreoKey ghi ở đây. Theo định dạn
 
 ## [Chưa phát hành]
 
+## [0.10.2] - 2026-12-15
+
 ### Đã sửa
 
 - Hạn chế xóa nhầm chữ khi đổi ô nhập hoặc đang chọn văn bản. Ngừng gửi nếu một lần sửa có thể đã thực hiện dở.

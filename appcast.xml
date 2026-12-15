@@ -520,6 +520,30 @@
                  type="application/octet-stream"
                  sparkle:edSignature="M2+zc4PA4NWYF4V9F8HJN8/vM1CY4sNPnU1RB3+Wqu++sDkgUH7c3EY2EA6COrNCAL8qzPCXGY2oc9SWD1xuBQ==" length="4949871" />
     </item>
+    <item>
+      <title>0.10.2</title>
+      <pubDate>Tue, 15 Dec 2026 08:05:17 +0000</pubDate>
+      <sparkle:version>31</sparkle:version>
+      <sparkle:shortVersionString>0.10.2</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<h3>Đã sửa</h3>
+<ul>
+<li>Hạn chế xóa nhầm chữ khi đổi ô nhập hoặc đang chọn văn bản. Ngừng gửi nếu một lần sửa có thể đã thực hiện dở.</li>
+<li>Đồng bộ cách bật tắt bằng menu và phím tắt khi nhớ trạng thái theo ứng dụng. Giữ bộ gõ hệ thống khi khởi động.</li>
+<li>Khôi phục đúng viết hoa đầu câu sau Backspace. Giữ nội dung gõ tắt cũ nếu lưu thay thế thất bại.</li>
+<li>Chuyển mã đúng dấu tổ hợp tiếng Việt và giữ phần văn bản sau ký tự NUL.</li>
+</ul>
+<h3>Đã đổi</h3>
+<ul>
+<li>Giảm thời gian xử lý Telex, VNI, chuỗi gõ dài và xóa liên tục. Chuyển việc ghi trạng thái phím tắt sang luồng nền.</li>
+<li>Khôi phục từng mục cấu hình còn đọc được, giữ riêng các bản sao lưu và giới hạn dung lượng nhật ký chẩn đoán.</li>
+</ul>]]></description>
+      <enclosure url="https://github.com/OreoSolutions/oreokey/releases/download/v0.10.2/OreoKey.dmg"
+                 sparkle:version="31"
+                 sparkle:shortVersionString="0.10.2"
+                 type="application/octet-stream"
+                 sparkle:edSignature="qSwhneUNlG3jZ7vv43c4lOSG8maB43ZtA8Q4HJZTZHWZux4YNdib/VbLeLecIluH2aPBARvKzJMWzga7awDODg==" length="5094895" />
+    </item>
     <!-- RELEASE_ITEMS -->
   </channel>
 </rss>
