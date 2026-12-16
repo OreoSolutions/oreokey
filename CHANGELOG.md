@@ -6,6 +6,8 @@ Mọi thay đổi đáng chú ý của OreoKey ghi ở đây. Theo định dạn
 
 ## [Chưa phát hành]
 
+## [0.10.3] - 2026-12-16
+
 ### Đã sửa
 
 - Sửa lỗi mất dấu ở từ đầu tiên khi thanh tìm kiếm của Dia tự điền gợi ý. Gõ `quasn awn quasn` bằng Telex giờ cho ra `quán ăn quán`.
