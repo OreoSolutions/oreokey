@@ -14,6 +14,8 @@ pub struct AppProfile {
     pub mode: Option<FixMode>,
     #[serde(default)]
     pub browser_fix: bool,
+    /// Limit inline completion handling to this exact AXIdentifier.
+    pub autocomplete_id: Option<String>,
     /// Luôn gửi phím hủy autocomplete trước backspace, bất kể AX nói gì
     /// — cho app có ghost text mà AXSelectedTextRange báo 0 (Spotlight).
     #[serde(default)]
@@ -42,6 +44,8 @@ pub struct Profiles {
 pub struct ResolvedProfile {
     pub mode: FixMode,
     pub browser_fix: bool,
+    /// Limit inline completion handling to this exact AXIdentifier.
+    pub autocomplete_id: Option<String>,
     pub force_clear: bool,
     pub select_replace: bool,
     pub delay_ms: u64,
@@ -52,6 +56,7 @@ impl Default for ResolvedProfile {
         ResolvedProfile {
             mode: FixMode::Auto,
             browser_fix: false,
+            autocomplete_id: None,
             force_clear: false,
             select_replace: false,
             delay_ms: 3,
@@ -116,6 +121,7 @@ impl Profiles {
             resolved.mode = m;
         }
         resolved.browser_fix = p.browser_fix;
+        resolved.autocomplete_id.clone_from(&p.autocomplete_id);
         resolved.force_clear = p.force_clear;
         resolved.select_replace = p.select_replace;
         if p.delay_ms > 0 {

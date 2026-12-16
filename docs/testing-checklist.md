@@ -28,6 +28,7 @@ Câu chuẩn: `Tôi yêu tiếng nước tôi từ khi mới ra đời` (Telex:
 | Safari — thanh địa chỉ (autocomplete!) | browser_fix | ☐ |
 | Chrome — trang web | inject_fast (không nháy bôi đen) | ☐ |
 | Chrome — thanh địa chỉ (autocomplete!) | browser_fix | ☐ |
+| Dia — thanh tìm kiếm có gợi ý đang được chọn | commandBarTextField | ☐ |
 | Excel | inject_slow | ☐ |
 | Word | inject_slow | ☐ |
 | Messenger | inject_fast | ☐ |
@@ -42,6 +43,7 @@ Câu chuẩn: `Tôi yêu tiếng nước tôi từ khi mới ra đời` (Telex:
 
 - [ ] Gõ VNI `To6i ye6u tie6ng1 nu7o7c1 to6i tu72 khi mo7i1 ra d9o7i2` ra cùng câu chuẩn.
 - [ ] Chọn một đoạn trong ô nhập thường. Gõ tiếp không làm mất ký tự trước vùng chọn.
+- [ ] Trong cửa sổ mới của Dia, gõ `qua` đến khi thấy phần gợi ý bôi đen, rồi gõ tiếp `sn awn quasn`. Kết quả phải là `quán ăn quán`. Thử lại với `quans` và kiểm tra cả ô soạn thảo trong trang.
 - [ ] Thử gợi ý cuối URL và chọn thủ công giữa URL trên Chrome và Safari.
 - [ ] Đổi cửa sổ khi bung macro dài. Không đưa phần còn lại sang app mới.
 - [ ] Nhấn ⌃⇧Space ngay sau Space bung macro. Trạng thái đổi đúng một lần.

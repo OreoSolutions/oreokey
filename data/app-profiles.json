@@ -7,6 +7,7 @@
     "com.google.Chrome.*": { "mode": "inject_fast", "browser_fix": true },
     "com.microsoft.edgemac.*": { "mode": "inject_fast", "browser_fix": true },
     "com.brave.Browser.*": { "mode": "inject_fast", "browser_fix": true },
+    "company.thebrowser.dia": { "mode": "auto", "browser_fix": true, "autocomplete_id": "commandBarTextField" },
     "company.thebrowser.Browser": { "mode": "inject_fast", "browser_fix": true },
     "org.mozilla.firefox": { "mode": "inject_fast", "browser_fix": true },
     "app.zen-browser.zen": { "mode": "inject_fast", "browser_fix": true },
