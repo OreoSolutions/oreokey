@@ -1,5 +1,6 @@
 //! One retained AX element per edit. A known mismatch is not permission
 //! to delete text via synthetic keys. Never replay an uncertain write.
+use super::profiles::ResolvedProfile;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -164,33 +165,23 @@ impl Focus {
 
     // A browser bundle alone does not identify an omnibox. Check the field
     // type as well as the actual prefix before touching selected text.
-    pub fn autocomplete(&self, old: &str, deadline: Instant) -> Result<bool, AxFail> {
+    pub fn autocomplete(
+        &self,
+        profile: &ResolvedProfile,
+        old: &str,
+        deadline: Instant,
+    ) -> Result<bool, AxFail> {
         let caret = self.caret?;
         if caret.length <= 0 {
             return Ok(false);
         }
-        let mut known = false;
-        for key in ["AXSubrole", "AXRole", "AXIdentifier"] {
+        let known = completion_field(profile, |key| {
             match attribute(&self.element, key, deadline) {
-                Ok(value) => {
-                    if let Some(v) = value.downcast::<CFString>() {
-                        if matches!(
-                            v.to_string().as_str(),
-                            "AXSearchField"
-                                | "AXComboBox"
-                                | "AXURLField"
-                                | "address and search bar"
-                                | "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"
-                        ) {
-                            known = true;
-                            break;
-                        }
-                    }
-                }
-                Err(AxFail::Unsupported) => (),
-                Err(e) => return Err(e),
+                Ok(value) => Ok(value.downcast::<CFString>().map(|s| s.to_string())),
+                Err(AxFail::Unsupported) => Ok(None),
+                Err(e) => Err(e),
             }
-        }
+        })?;
         if !known || old.is_empty() {
             return Ok(false);
         }
@@ -205,6 +196,35 @@ impl Focus {
         }
         Ok(self.still_focused(deadline)? && self.selection(deadline)? == caret)
     }
+}
+
+fn completion_field(
+    profile: &ResolvedProfile,
+    mut read: impl FnMut(&'static str) -> Result<Option<String>, AxFail>,
+) -> Result<bool, AxFail> {
+    if !profile.browser_fix {
+        return Ok(false);
+    }
+    // Dia exposes its native command bar as AXTextArea, just like a
+    // regular editor. Never broaden the allowed roles to all text areas.
+    if let Some(id) = profile.autocomplete_id.as_deref() {
+        return Ok(read("AXIdentifier")?.as_deref() == Some(id));
+    }
+    for key in ["AXSubrole", "AXRole", "AXIdentifier"] {
+        if matches!(
+            read(key)?.as_deref(),
+            Some(
+                "AXSearchField"
+                    | "AXComboBox"
+                    | "AXURLField"
+                    | "address and search bar"
+                    | "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"
+            )
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn matches_completion(value: &str, caret: CFRange, old: &str) -> bool {
@@ -445,6 +465,32 @@ mod tests {
             error,
             writes: Cell::new(0),
         }
+    }
+
+    #[test]
+    fn dia_first_word_with_inline_completion() {
+        use crate::platform::profiles::Profiles;
+        let profiles = Profiles::load_default();
+        let accepts = |bundle: &str, id: &str| {
+            let profile = profiles.resolve(bundle, &Default::default(), None);
+            completion_field(&profile, |key| {
+                Ok(match key {
+                    "AXIdentifier" => Some(id.into()),
+                    "AXRole" => Some("AXTextArea".into()),
+                    _ => None,
+                })
+            })
+            .unwrap()
+        };
+        // Dia 1.62, "qua" followed by a selected 31-unit suggestion.
+        let text = format!("qua{}", "x".repeat(31));
+        assert!(accepts("company.thebrowser.dia", "commandBarTextField"));
+        assert!(matches_completion(&text, CFRange::init(3, 31), "a"));
+        assert!(!matches_completion(&text, CFRange::init(3, 30), "a"));
+        assert!(!matches_completion(&text, CFRange::init(3, 31), "o"));
+        assert!(!accepts("company.thebrowser.dia", "pageEditor"));
+        assert!(!accepts("com.google.Chrome", "commandBarTextField"));
+        assert!(!accepts("other.app", "commandBarTextField"));
     }
 
     #[test]

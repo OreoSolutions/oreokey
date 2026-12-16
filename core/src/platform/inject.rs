@@ -59,10 +59,13 @@ impl Edit<'_> {
         let mut clear = Clear::None;
         if selected {
             // Explicitly selected text is not necessarily a suggestion.
-            if mode == FixMode::AxOnly || !self.profile.browser_fix {
+            if mode == FixMode::AxOnly {
                 return Outcome::Failed;
             }
-            match focus.unwrap().autocomplete(self.old, deadline) {
+            match focus
+                .unwrap()
+                .autocomplete(self.profile, self.old, deadline)
+            {
                 Ok(true) => clear = Clear::Backspace,
                 Err(AxFail::Timeout) => {
                     cache(AxFail::Timeout);
