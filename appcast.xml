@@ -560,6 +560,22 @@
                  type="application/octet-stream"
                  sparkle:edSignature="ESVChwUtqXBQo9G4qQLWhGgfypuj1Wc+GPIqfS8iMJ/MgBJPEzZMkTWAeLS8AAWg8YNBJ5ZX3amKj7nxE0uDCg==" length="5098529" />
     </item>
+    <item>
+      <title>0.10.4</title>
+      <pubDate>Tue, 22 Dec 2026 02:14:34 +0000</pubDate>
+      <sparkle:version>33</sparkle:version>
+      <sparkle:shortVersionString>0.10.4</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<h3>Đã sửa</h3>
+<ul>
+<li>Gõ được từ viết tắt có <code>đ</code> ở giữa hoặc nhiều <code>đ</code> ở mức chính tả Thường: <code>đcđ</code>, <code>VĐV</code>, <code>HĐND</code>, <code>BĐS</code>. <code>HDD</code> và <code>HDDs</code> vẫn giữ nguyên.</li>
+</ul>]]></description>
+      <enclosure url="https://github.com/OreoSolutions/oreokey/releases/download/v0.10.4/OreoKey.dmg"
+                 sparkle:version="33"
+                 sparkle:shortVersionString="0.10.4"
+                 type="application/octet-stream"
+                 sparkle:edSignature="prgAhbAE2olkSiYU1TgW2TFSd1RBUmcbIMymVhLJL8spzXLwZz+RpIZupx/Czm3jVrtLCRmX4M5GftGw4XV6DA==" length="5100152" />
+    </item>
     <!-- RELEASE_ITEMS -->
   </channel>
 </rss>
