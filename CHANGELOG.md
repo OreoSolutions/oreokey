@@ -6,6 +6,10 @@ Mọi thay đổi đáng chú ý của OreoKey ghi ở đây. Theo định dạn
 
 ## [Chưa phát hành]
 
+### Đã sửa
+
+- Gõ được từ viết tắt có `đ` ở giữa hoặc nhiều `đ` ở mức chính tả Thường: `đcđ`, `VĐV`, `HĐND`, `BĐS`. `HDD` và `HDDs` vẫn giữ nguyên.
+
 ## [0.10.3] - 2026-12-16
 
 ### Đã sửa

@@ -5,6 +5,7 @@
 //! trước khi bấm `w` thành `dường`) — thà bỏ sót còn hơn phá từ đúng.
 
 use super::syllable::{marked_lower, vowel_indices};
+use super::Letter;
 use super::Tone;
 use super::WordState;
 
@@ -105,6 +106,25 @@ pub fn is_live_prefix(state: &WordState) -> bool {
     FINALS.iter().any(|f| f.starts_with(&final_c))
 }
 
+/// Từ viết tắt không nguyên âm có đ: đầu từ (đc, đcđ) hoặc giữa từ (VĐV,
+/// HĐND, BĐS). đ chỉ ở cuối thì không nhận, để giữ HDD/CDD. "HDDs" có cùng
+/// dạng với BĐS nên phải loại đích danh.
+fn is_abbreviation(letters: &[Letter]) -> bool {
+    let Some(i) = letters.iter().position(|l| l.stroke) else {
+        return false;
+    };
+    let hdds = letters.iter().map(marked_lower).eq("hđs".chars());
+    i == 0 || (i + 1 < letters.len() && !hdds)
+}
+
+/// Từ viết tắt có đ còn gõ dở ("hđ" chờ "nd"): văn bản được khôi phục nhưng
+/// chưa được khóa. Có nguyên âm hoặc ký tự lạ thì không còn là viết tắt.
+pub fn is_live_abbreviation(state: &WordState) -> bool {
+    state.letters.iter().any(|l| l.stroke)
+        && !state.has_vowel()
+        && state.letters.iter().all(|l| l.base.is_ascii_alphabetic())
+}
+
 /// Từ có bị engine biến đổi không (có thanh hoặc dấu phụ). Chỉ những từ
 /// bị biến đổi mới cần khôi phục — kết quả của việc hủy dấu (`ass`→`as`)
 /// không được tính.
@@ -122,20 +142,19 @@ pub fn is_acceptable(state: &WordState, loose: bool) -> bool {
     if letters.iter().any(|l| !l.base.is_ascii_alphabetic()) {
         return false;
     }
-    // đ chỉ đứng đầu từ.
-    if letters.iter().skip(1).any(|l| l.stroke) {
-        return false;
-    }
     let vidx = vowel_indices(letters);
     let Some(&run_start) = vidx.first() else {
         // Không có nguyên âm.
         if loose {
-            // Từ viết tắt kiểu đc/đk/đt: chấp nhận nếu chữ đầu mang gạch.
-            return letters.first().is_some_and(|l| l.stroke);
+            return is_abbreviation(letters);
         }
         // Strict: chỉ chấp nhận mỗi "đ" trơ (đang gõ dở "đi"...).
         return letters.len() == 1 && letters[0].stroke;
     };
+    // Trong âm tiết có nguyên âm, đ chỉ đứng đầu.
+    if letters.iter().skip(1).any(|l| l.stroke) {
+        return false;
+    }
     // Cụm nguyên âm phải liên tục; nguyên âm sau phụ âm cuối → không hợp lệ.
     let mut run_end = run_start;
     for &i in &vidx[1..] {
@@ -318,7 +337,32 @@ mod tests {
     fn loose_allows_abbreviations() {
         // Từ viết tắt có dấu, phụ âm cuối/không nguyên âm → được giữ.
         assert_eq!(standard("ddc"), "đc"); // đ + c, không nguyên âm
+        assert_eq!(standard("ddcdd"), "đcđ"); // nhiều đ trong từ viết tắt
+        assert_eq!(standard("DDCDD"), "ĐCĐ");
+        assert_eq!(standard("ddcddd"), "đcdd"); // gõ lặp vẫn hủy đ cuối
+        assert_eq!(standard("hdd"), "hdd"); // không mở đầu bằng đ
+        assert_eq!(standard("ladder"), "ladder");
         assert_eq!(standard("nefk"), "nèk"); // đuôi k không hợp lệ vẫn cho
+    }
+
+    #[test]
+    fn abbreviations_with_inner_d_stroke() {
+        assert_eq!(standard("vddv"), "vđv");
+        assert_eq!(standard("VDDV"), "VĐV");
+        assert_eq!(standard("HDDND"), "HĐND");
+        assert_eq!(standard("HDDQT"), "HĐQT");
+        assert_eq!(standard("BDDS"), "BĐS");
+        // Ổ cứng: đ ở cuối, và số nhiều trùng dạng với BĐS.
+        for w in ["HDD", "SDD", "HDDs", "hdds", "HDDS"] {
+            assert_eq!(standard(w), w);
+        }
+        // Có nguyên âm theo sau → không phải viết tắt, giữ nguyên phím gốc.
+        assert_eq!(standard("hddos"), "hddos");
+        // Xóa về giữa chừng rồi gõ tiếp vẫn ra chữ có dấu.
+        assert_eq!(standard("vddv\u{8}v"), "vđv");
+        assert_eq!(standard("hddx\u{8}\u{8}ddnd"), "hđnd");
+        // Mức Chặt không nhận viết tắt.
+        assert_eq!(t("vddv"), "vddv");
     }
 
     #[test]

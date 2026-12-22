@@ -555,7 +555,10 @@ impl Engine {
                     // is_live_prefix cố ý KHÔNG xét thanh điệu (tone-blind) — nhờ
                     // vậy một nhân âm đã có thanh nhưng chưa xong dấu mũ/móc vẫn
                     // được coi là còn sống. Đừng thêm kiểm tra thanh ở đây.
-                    if !spell::is_live_prefix(&state) {
+                    let live = spell::is_live_prefix(&state)
+                        || (self.cfg.spell_mode == SpellMode::Standard
+                            && spell::is_live_abbreviation(&state));
+                    if !live {
                         self.raw_mode = true;
                         self.frozen_prefix = None;
                         // Từ đây raw_mode hiển thị self.raw nguyên văn — đồng bộ
